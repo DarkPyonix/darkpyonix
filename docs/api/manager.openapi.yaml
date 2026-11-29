@@ -1939,7 +1939,7 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '413':
-          description: The body is over 64 MiB.
+          description: The body is over 64 MiB (`payload_too_large`).
         '500':
           $ref: '#/components/responses/InternalError'
   /api/editor/{runtime}/presets:
@@ -2723,6 +2723,9 @@ components:
               - token_revoked
               - editor_unavailable
               - extension_failed
+              - vsix_missing
+              - vsix_hash_mismatch
+              - payload_too_large
             message:
               type: string
             data:
