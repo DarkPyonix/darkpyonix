@@ -1758,7 +1758,7 @@ const OP_PUT_VSIX: &[u16] = &[201, 204, 400, 401, 403, 413, 500];
 fn vsix_too_large() -> ApiError {
     ApiError::new(
         StatusCode::PAYLOAD_TOO_LARGE,
-        "bad_request",
+        "payload_too_large",
         format!("a VSIX is at most {} MiB", VSIX_MAX / (1024 * 1024)),
     )
 }

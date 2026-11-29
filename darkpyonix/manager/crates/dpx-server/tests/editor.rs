@@ -940,6 +940,14 @@ async fn test_fr_m10_a_vsix_over_the_limit_is_413() {
     }
     let head = String::from_utf8_lossy(&head).to_string();
     assert!(head.starts_with("HTTP/1.1 413"), "{head}");
+    let len: usize = head
+        .lines()
+        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+        .expect("content-length");
+    let mut body = vec![0u8; len];
+    tcp.read_exact(&mut body).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "payload_too_large", "{body}");
     contract().check("PUT", &path, 413);
     // Streamed without a length: cut at the limit.
     let chunk = vec![0u8; 1024 * 1024];
