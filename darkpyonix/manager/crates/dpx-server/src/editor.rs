@@ -1124,6 +1124,8 @@ pub struct ExtensionRequest {
     pub id: String,
     #[serde(default)]
     pub version: Option<String>,
+    #[serde(default)]
+    pub vsix: Option<String>,
 }
 
 /// `publisher.name`, the form `--install-extension` takes besides paths and URLs, which are not
@@ -1135,6 +1137,11 @@ pub fn is_extension_id(id: &str) -> bool {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     };
     matches!(id.split_once('.'), Some((p, n)) if ok(p) && ok(n))
+}
+
+/// A SHA-256 as the VSIX store names it: 64 lowercase hex characters.
+pub fn is_vsix_hash(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn is_extension_version(v: &str) -> bool {
@@ -1164,12 +1171,8 @@ pub async fn install_extension(
         {
             return Err(ApiError::bad_request("invalid version"));
         }
-        if rt == "vsc" {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "conflict",
-                "VS Code installs its own extensions from the Microsoft marketplace",
-            ));
+        if req.vsix.as_deref().is_some_and(|h| !is_vsix_hash(h)) {
+            return Err(ApiError::bad_request("vsix must be 64 lowercase hex characters"));
         }
         let cfg = st.editors.config().map_err(config_error)?;
         let Some(inst) = cfg.installed(rt) else {
@@ -1183,8 +1186,11 @@ pub async fn install_extension(
         let ext = ExtensionRef {
             id: req.id,
             version: req.version,
+            vsix: req.vsix,
         };
-        run_server_cli(&inst, &data, &["--install-extension", &ext.spec()])
+        let args = install_args(&st.editors.home, &ext)?;
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_server_cli(&inst, &data, &args)
             .await
             .map_err(|out| extension_failed(&ext.id, "installed", out))?;
         Ok((StatusCode::OK, Json(json!({"installed": true}))).into_response())
@@ -1205,13 +1211,6 @@ pub async fn delete_extension(
         let rt = runtime_of(&runtime)?;
         if !is_extension_id(&id) {
             return Err(ApiError::bad_request("id must be publisher.name"));
-        }
-        if rt == "vsc" {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "conflict",
-                "VS Code manages its own extensions",
-            ));
         }
         if id.eq_ignore_ascii_case(PRESETS_ID) {
             return Err(ApiError::new(
@@ -1322,6 +1321,9 @@ pub struct ExtensionRef {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// SHA-256 of a VSIX in the store, installed instead of asking a gallery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsix: Option<String>,
 }
 
 impl ExtensionRef {
@@ -1556,6 +1558,7 @@ pub async fn put_presets(
                 || e.version
                     .as_deref()
                     .is_some_and(|v| !is_extension_version(v))
+                || e.vsix.as_deref().is_some_and(|h| !is_vsix_hash(h))
             {
                 return Err(ApiError::bad_request(format!(
                     "invalid extension {:?}",
@@ -1566,13 +1569,6 @@ pub async fn put_presets(
         if req.theme.as_deref().is_some_and(str::is_empty) {
             return Err(ApiError::bad_request("theme must not be empty"));
         }
-        if rt == "vsc" && !req.extensions.is_empty() {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "conflict",
-                "VS Code installs its own extensions from the Microsoft marketplace",
-            ));
-        }
         let cfg = st.editors.config().map_err(config_error)?;
         let Some(inst) = cfg.installed(rt) else {
             return Err(ApiError::new(
@@ -1582,6 +1578,11 @@ pub async fn put_presets(
             ));
         };
         let home = st.editors.home.clone();
+        for e in &req.extensions {
+            if let Some(h) = &e.vsix {
+                stored_vsix(&home, h)?;
+            }
+        }
         let data = data_dir(&home, rt);
         let presets = Presets {
             extensions: req.extensions,
@@ -1608,18 +1609,26 @@ pub async fn put_presets(
                 .unwrap_or_default();
             for e in &presets.extensions {
                 let have = listed.get(&e.id.to_ascii_lowercase());
-                let missing = match (&e.version, have) {
+                // A VSIX names its own version in its `package.json`.
+                let want = match &e.vsix {
+                    Some(h) => vsix_version(&stored_vsix(&home, h)?),
+                    None => e.version.clone(),
+                };
+                let missing = match (want, have) {
                     (_, None) => true,
-                    (Some(want), Some(v)) => want != v,
-                    (None, Some(_)) => false,
+                    (Some(want), Some(v)) => &want != v,
+                    (None, Some(_)) => e.vsix.is_some(),
                 };
                 if missing {
-                    run_server_cli(&inst, &data, &["--install-extension", &e.spec()])
+                    let args = install_args(&home, e)?;
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    run_server_cli(&inst, &data, &args)
                         .await
                         .map_err(|out| extension_failed(&e.id, "installed", out))?;
                 }
             }
         }
+        remove_unnamed_vsix(&home);
         if changed {
             st.editors.restart(rt).await;
         }
@@ -1631,6 +1640,179 @@ pub async fn put_presets(
     }
     .await;
     finish(r, OP_PUT_PRESETS)
+}
+
+// ------------------------------------------------------------------ VSIX store (FR-M10)
+
+/// The largest VSIX `PUT /api/editor/vsix/{sha256}` takes.
+pub const VSIX_MAX: usize = 64 * 1024 * 1024;
+
+/// `<home>/editor/vsix/<sha256>.vsix`.
+pub fn vsix_path(home: &Path, sha256: &str) -> PathBuf {
+    editor_dir(home).join("vsix").join(format!("{sha256}.vsix"))
+}
+
+/// The stored VSIX of `sha256`, or `422 vsix_missing`.
+fn stored_vsix(home: &Path, sha256: &str) -> Result<PathBuf, ApiError> {
+    let path = vsix_path(home, sha256);
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "vsix_missing",
+            format!("no VSIX {sha256} is stored: PUT /api/editor/vsix/{sha256} first"),
+        )
+        .with_data(json!({"vsix": sha256})))
+    }
+}
+
+/// The CLI arguments that install `ext`: the stored VSIX with `--force`, or the gallery id.
+fn install_args(home: &Path, ext: &ExtensionRef) -> Result<Vec<String>, ApiError> {
+    Ok(match &ext.vsix {
+        Some(h) => vec![
+            "--install-extension".into(),
+            stored_vsix(home, h)?.to_string_lossy().into_owned(),
+            "--force".into(),
+        ],
+        None => vec!["--install-extension".into(), ext.spec()],
+    })
+}
+
+/// The `version` of `extension/package.json` in a VSIX, if it can be read.
+pub fn vsix_version(path: &Path) -> Option<String> {
+    let zip = std::fs::read(path).ok()?;
+    let manifest = zip_entry(&zip, "extension/package.json")?;
+    let v: Value = serde_json::from_slice(&manifest).ok()?;
+    v["version"].as_str().map(String::from)
+}
+
+/// One entry of a zip, stored or deflated, found through the central directory.
+fn zip_entry(zip: &[u8], name: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let u16_at = |i: usize| -> Option<usize> { Some(u16::from_le_bytes(zip.get(i..i + 2)?.try_into().ok()?) as usize) };
+    let u32_at = |i: usize| -> Option<usize> { Some(u32::from_le_bytes(zip.get(i..i + 4)?.try_into().ok()?) as usize) };
+    // The end record is the last 22 bytes plus a comment of at most 64 KiB.
+    let floor = zip.len().saturating_sub(22 + 0xffff);
+    let eocd = (floor..=zip.len().checked_sub(22)?)
+        .rev()
+        .find(|&i| zip[i..i + 4] == *b"PK\x05\x06")?;
+    let count = u16_at(eocd + 10)?;
+    let mut at = u32_at(eocd + 16)?;
+    for _ in 0..count {
+        if zip.get(at..at + 4)? != b"PK\x01\x02" {
+            return None;
+        }
+        let method = u16_at(at + 10)?;
+        let size = u32_at(at + 20)?;
+        let (n, extra, comment) = (u16_at(at + 28)?, u16_at(at + 30)?, u16_at(at + 32)?);
+        let local = u32_at(at + 42)?;
+        let entry = zip.get(at + 46..at + 46 + n)?;
+        at += 46 + n + extra + comment;
+        if entry != name.as_bytes() {
+            continue;
+        }
+        if zip.get(local..local + 4)? != b"PK\x03\x04" {
+            return None;
+        }
+        let start = local + 30 + u16_at(local + 26)? + u16_at(local + 28)?;
+        let data = zip.get(start..start.checked_add(size)?)?;
+        return match method {
+            0 => Some(data.to_vec()),
+            8 => {
+                let mut out = Vec::new();
+                flate2::read::DeflateDecoder::new(data)
+                    .take(VSIX_MAX as u64)
+                    .read_to_end(&mut out)
+                    .ok()?;
+                Some(out)
+            }
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Removes every stored VSIX that no runtime's last presets name.
+fn remove_unnamed_vsix(home: &Path) {
+    let named: std::collections::HashSet<String> = RUNTIMES
+        .iter()
+        .filter_map(|rt| load_presets(home, rt))
+        .flat_map(|p| p.extensions.into_iter().filter_map(|e| e.vsix))
+        .collect();
+    let Ok(dir) = std::fs::read_dir(editor_dir(home).join("vsix")) else {
+        return;
+    };
+    for entry in dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(h) = name.strip_suffix(".vsix") {
+            if is_vsix_hash(h) && !named.contains(h) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+const OP_PUT_VSIX: &[u16] = &[201, 204, 400, 401, 403, 413, 500];
+
+fn vsix_too_large() -> ApiError {
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "bad_request",
+        format!("a VSIX is at most {} MiB", VSIX_MAX / (1024 * 1024)),
+    )
+}
+
+/// `PUT /api/editor/vsix/{sha256}`: stores a VSIX once, checked against its hash (FR-M10).
+pub async fn put_vsix(
+    State(st): State<Arc<AppState>>,
+    Extension(p): Extension<Principal>,
+    UrlPath(sha256): UrlPath<String>,
+    req: Request,
+) -> Response {
+    let r = async {
+        master_only(&p)?;
+        if !is_vsix_hash(&sha256) {
+            return Err(ApiError::bad_request("the path must be a SHA-256 in 64 lowercase hex characters"));
+        }
+        let declared = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        if declared.is_some_and(|n| n > VSIX_MAX as u64) {
+            return Err(vsix_too_large());
+        }
+        let body = axum::body::to_bytes(req.into_body(), VSIX_MAX).await.map_err(|e| {
+            let inner = e.into_inner();
+            let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(inner.as_ref());
+            while let Some(c) = cause {
+                if c.is::<http_body_util::LengthLimitError>() {
+                    return vsix_too_large();
+                }
+                cause = c.source();
+            }
+            ApiError::bad_request(format!("cannot read the body: {inner}"))
+        })?;
+        use sha2::Digest;
+        let got = hex::encode(sha2::Sha256::digest(&body));
+        if got != sha256 {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "vsix_hash_mismatch",
+                format!("the body's SHA-256 is {got}, not {sha256}"),
+            ));
+        }
+        let path = vsix_path(&st.editors.home, &sha256);
+        if path.is_file() {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        crate::util::write_private_atomic(&path, &body)
+            .map_err(|e| ApiError::internal(format!("cannot store {}: {e}", path.display())))?;
+        Ok(StatusCode::CREATED.into_response())
+    }
+    .await;
+    finish(r, OP_PUT_VSIX)
 }
 
 #[cfg(test)]
@@ -1754,6 +1936,20 @@ mod tests {
         assert!(!e.redeem(&t, "vsc"));
         assert!(!e.redeem(&t, "script"));
         assert!(e.redeem(&t, "ose"));
+    }
+
+    #[test]
+    fn test_fr_m10_vsix_version_is_read_from_its_package_json() {
+        let vsix = presets_vsix(r#"{"publisher":"p","name":"n","version":"2.3.4"}"#);
+        assert_eq!(
+            zip_entry(&vsix, "extension/package.json").as_deref(),
+            Some(br#"{"publisher":"p","name":"n","version":"2.3.4"}"#.as_slice())
+        );
+        assert_eq!(zip_entry(&vsix, "missing"), None);
+        assert_eq!(zip_entry(b"not a zip", "extension/package.json"), None);
+        assert!(is_vsix_hash(&"a".repeat(64)));
+        assert!(!is_vsix_hash(&"A".repeat(64)));
+        assert!(!is_vsix_hash("abc"));
     }
 
     #[test]

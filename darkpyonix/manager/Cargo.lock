@@ -505,6 +505,7 @@ dependencies = [
  "bytes",
  "crc32fast",
  "dpx-core",
+ "flate2",
  "futures",
  "gethostname",
  "hex",
