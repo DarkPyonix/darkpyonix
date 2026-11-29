@@ -1821,9 +1821,13 @@ paths:
       summary: Install one extension into the runtime
       description: 'Runs the runtime''s `--install-extension publisher.name[@version]` against its data dir
 
-        (Open VSX for `ose`). `vsc` answers `409`: VS Code installs its own extensions. `422`
+        (Open VSX for `ose`, the Microsoft marketplace for `vsc`). With `vsix` (a SHA-256), installs the
 
-        (`extension_failed`) carries the CLI output in `data.output`.
+        VSIX stored by `PUT /api/editor/vsix/{sha256}` instead of asking a gallery; `422`
+
+        (`vsix_missing`) when none is stored. `422` (`extension_failed`) carries the CLI output in
+
+        `data.output`.
 
         '
       requestBody:
@@ -1869,11 +1873,9 @@ paths:
       summary: Remove one extension from the runtime
       description: 'Runs the runtime''s `--uninstall-extension publisher.name` against its data dir. An
 
-        extension that is not installed answers `204` without running anything. `vsc`, a runtime
+        extension that is not installed answers `204` without running anything. A runtime that is
 
-        that is not installed and `darkpyonix.presets` (which follows `PUT .../presets`) answer
-
-        `409`. `422` (`extension_failed`) carries the CLI output in `data.output`. An extension still
+        not installed and `darkpyonix.presets` (which follows `PUT .../presets`) answer `409`. `422` (`extension_failed`) carries the CLI output in `data.output`. An extension still
 
         in the last presets comes back on the next `PUT .../presets`.
 
@@ -1895,6 +1897,51 @@ paths:
           $ref: '#/components/responses/ExtensionFailed'
         '500':
           $ref: '#/components/responses/InternalError'
+  /api/editor/vsix/{sha256}:
+    parameters:
+    - name: sha256
+      in: path
+      required: true
+      description: SHA-256 of the VSIX file, 64 lowercase hex characters.
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{64}$'
+    put:
+      tags:
+      - Editor
+      operationId: putEditorVsix
+      summary: Store a VSIX the node passes from the main server
+      description: 'For an extension that is on no gallery (the DarkPyonix theme). The body is the VSIX file;
+
+        the manager checks its SHA-256 against the path (`400` `vsix_hash_mismatch`) and stores it
+
+        once under `DARKPYONIX_HOME/editor/vsix/`, mode 0600. Extensions name it with `vsix`. A VSIX the
+
+        last presets no longer name is removed after the next `PUT .../presets`.
+
+        '
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '201':
+          description: Stored.
+        '204':
+          description: Already stored.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          description: The body is over 64 MiB.
+        '500':
+          $ref: '#/components/responses/InternalError'
   /api/editor/{runtime}/presets:
     parameters:
     - $ref: '#/components/parameters/EditorRuntime'
@@ -1911,7 +1958,9 @@ paths:
 
         `darkpyonix.presets` (`contributes.configurationDefaults`); a user''s own settings win. A running
 
-        server restarts when the defaults changed. `vsc` with extensions answers `409`.
+        server restarts when the defaults changed. An extension with `vsix` is installed from the
+
+        stored VSIX, and not again when the installed version equals the VSIX''s.
 
         '
       requestBody:
@@ -2119,6 +2168,11 @@ components:
           description: '`publisher.name`.'
         version:
           type: string
+        vsix:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: SHA-256 of a VSIX stored by `PUT /api/editor/vsix/{sha256}`; installed instead of
+            asking a gallery.
     EditorPresets:
       type: object
       properties:
