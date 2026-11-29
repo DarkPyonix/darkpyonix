@@ -89,6 +89,27 @@ local work areas (`.scratch/`, `.claude/worktrees/`) are not part of the tree.
 6. Kernel tests run against every interpreter available on the machine (`NFR-K1`), not only
    the one running the test suite.
 
+## No legacy or interim code
+
+Owner, 2026-11-29: "레거시 코드들 임시로 남겨둔것들 있던데 왜 일을 그딴식으로 하는거야? 이번에 정상적으로
+바로잡도록 하고, 그딴식으로 작업하게 허용한 규정 메모리 문서 전부 리바이즈 진행해".
+
+1. **Nothing temporary merges.** No legacy, interim, transitional, compatibility or parallel code
+   path, no "kept for now", no "removed in a later PR". A migration deletes the old path in the
+   same PR that adds the new one.
+2. **Toolkit bugs are fixed in the toolkit.** A bug in compose-rust, dioxus-compose or
+   compose-multiplatform-core-extended gets an issue there and is fixed there first. No workaround
+   for it merges in the code that uses the toolkit; that PR waits for the fix or lands with the new
+   pin. When a fix ships, the code that waited is cleaned in the next PR and checked on a display
+   then, never "kept until checked".
+3. **No stand-ins for a missing part.** A screen or client whose server side is missing gets the
+   server side built (SPEC first), not a local or demo stand-in in production code.
+4. **Old data formats** are migrated once, on read, by a tested migration that has a removal
+   date in the SPEC; no field is kept only "for backwards compatibility".
+5. Plans and reviews reject any step that schedules a leftover. An existing marker of this kind
+   (`TODO(server)`, `TODO(<toolkit>#N)`, "workaround kept until", "legacy", "transitional") is a
+   bug to fix, not a convention to copy.
+
 ## Hard constraints (INTENT)
 
 Never introduce anything that violates these. If a task seems to require it, stop and ask.
