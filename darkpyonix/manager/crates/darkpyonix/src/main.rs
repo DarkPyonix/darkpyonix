@@ -12,6 +12,7 @@ mod editor_cmd;
 mod manager;
 mod render;
 mod service_cmd;
+mod term_cmd;
 mod sse;
 
 use clap::Parser;
@@ -33,6 +34,9 @@ fn main() {
     }
     if let args::Command::Service(s) = cli.command {
         std::process::exit(service_cmd::run(s));
+    }
+    if let args::Command::Term(t) = cli.command {
+        std::process::exit(term_cmd::run(&t.args));
     }
     let out = commands::Out::new(cli.json);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");

@@ -61,6 +61,7 @@ pub fn run_manager(opts: ManagerOpts) -> Result<(), String> {
         let backend = dpx_kernel::RealBackend::from_env()
             .map_err(|e| format!("cannot start kernel backend: {e}"))?;
         let home = dpx_server::default_home();
+        let restore_home = home.clone();
         let mut config = match opts.mode {
             Mode::Ephemeral => dpx_server::ServerConfig::ephemeral(home),
             Mode::Dedicated => dpx_server::ServerConfig::dedicated(home, opts.host.clone(), opts.port),
@@ -81,6 +82,10 @@ pub fn run_manager(opts: ManagerOpts) -> Result<(), String> {
         let handle = dpx_server::serve(config, std::sync::Arc::new(backend))
             .await
             .map_err(|e| format!("cannot serve: {e}"))?;
+        if opts.mode == Mode::Dedicated {
+            // Terminals running before a reboot come back (SPEC FR-M12).
+            crate::term_cmd::spawn_restore(&restore_home);
+        }
         println!("{}", startup_line(&handle.url, &handle.token, std::process::id()));
         {
             use std::io::Write;

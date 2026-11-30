@@ -53,6 +53,18 @@ pub enum Command {
     Editor(EditorArgs),
     /// Register the dedicated manager as a user service (launchd, systemd --user, a logon task).
     Service(ServiceArgs),
+    /// Persistent terminals (SPEC FR-M11): `new`, `list`, `attach`, `kill`, `rm`, `restore`.
+    /// Each terminal is a keeper process found by discovery; it outlives this command and any
+    /// manager.
+    #[command(disable_help_flag = true)]
+    Term(TermArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TermArgs {
+    /// Passed to the keeper's front end in the `darkpyonix` package as they are.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<String>,
 }
 
 #[derive(Debug, Args)]
