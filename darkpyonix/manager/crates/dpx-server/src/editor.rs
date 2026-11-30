@@ -696,6 +696,7 @@ async fn run_once(
         .append(true)
         .open(editor_dir(home).join(format!("{runtime}.log")));
     let mut cmd = tokio::process::Command::new(&inst.program);
+    without_manager_secrets(&mut cmd);
     cmd.args(&args)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -1290,6 +1291,7 @@ async fn run_server_cli(inst: &Installed, data: &Path, args: &[&str]) -> Result<
         disable_signature_checks(data).map_err(|e| e.to_string())?;
     }
     let mut cmd = tokio::process::Command::new(&inst.program);
+    without_manager_secrets(&mut cmd);
     cmd.args(&inst.pre_args)
         .args(args)
         .args(["--server-data-dir", &data.to_string_lossy()])
@@ -1790,5 +1792,37 @@ mod tests {
         );
         e.age_tickets_for_test(USED_TICKET_TTL + Duration::from_secs(1));
         assert!(!e.redeem(&t, "ose"));
+    }
+}
+
+/// Whether `name` is one of the manager's own secrets, which the editor server must not inherit
+/// (SPEC FR-M9, #176): a `DARKPYONIX_` name with `TOKEN`, `SECRET` or `PASSWORD` in it or ending
+/// in `_KEY`.
+fn is_manager_secret(name: &str) -> bool {
+    name.starts_with("DARKPYONIX_")
+        && (name.contains("TOKEN") || name.contains("SECRET") || name.contains("PASSWORD") || name.ends_with("_KEY"))
+}
+
+/// Removes the manager's own secrets from what `cmd` inherits; every other variable passes.
+fn without_manager_secrets(cmd: &mut tokio::process::Command) {
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(is_manager_secret) {
+            cmd.env_remove(name);
+        }
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::is_manager_secret;
+
+    #[test]
+    fn test_fr_m9_manager_secret_names() {
+        for name in ["DARKPYONIX_MANAGER_TOKEN", "DARKPYONIX_HUB_SECRET", "DARKPYONIX_PASSWORD", "DARKPYONIX_SIGNING_KEY"] {
+            assert!(is_manager_secret(name), "{name}");
+        }
+        for name in ["DARKPYONIX_HOME", "DARKPYONIX_KEYBOARD", "GITHUB_TOKEN", "HTTPS_PROXY"] {
+            assert!(!is_manager_secret(name), "{name}");
+        }
     }
 }
