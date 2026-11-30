@@ -13,6 +13,7 @@
 |---|---|---|
 | `kernels/<kernel_id>.log` | 0600 | 커널 자신의 진단 로그(사용자 출력이 아님) |
 | `locks/<kernel_id>.lock` | 0600 | 파일당 커널 하나를 보장하는 OS 잠금 |
+| `terms/<term_id>.restore.json` | 0600 (폴더 0700) | 재부팅 뒤 복원 상태(SPEC FR-M12). 키퍼만 쓰고 매니저가 시작할 때만 읽음. 환경 변수와 화면은 없음 |
 | `sockets/<term_id>.sock` | 0600 (폴더 0700) | POSIX 전용. 터미널 키퍼의 소켓(§7.2). 경로 한도를 넘을 때는 커널 소켓과 같은 대체 폴더 |
 | `sockets/vscode-cli/<term_id>.sock` | 링크 | 영구 셸의 `VSCODE_IPC_HOOK_CLI`. 키퍼가 지금 에디터 서버의 소켓으로 바꿔 거는 심볼릭 링크(§7.2 `SET_CLI_HOOK`) |
 | `sockets/<kernel_id>.sock` | 0600 (폴더 0700) | POSIX 전용. 커널의 제어 채널(§3)인 유닉스 도메인 소켓. 스트림 넘김(§3.7)도 여기서 받습니다. 경로가 OS 한도(macOS 104바이트, Linux 108바이트)를 넘으면 `<tempfile.gettempdir()>/darkpyonix-<uid>/<kernel_id>.sock`(폴더 0700)을 씁니다. 실제 경로는 announce의 `control`로 알립니다 |
@@ -410,6 +411,7 @@ SPEC FR-A5, FR-A6, FR-K10, PR-7, INTENT D17. 커널 접근 토큰(초기, 로그
 | `0x04 KILL` | 클라이언트 → 키퍼 | `{signal?}` |
 | `0x05 SET_CLI_HOOK` | 클라이언트 → 키퍼 | `{path}`: 지금 에디터 서버의 `VSCODE_IPC_HOOK_CLI` |
 | `0x06 REMOVE` | 클라이언트 → 키퍼 | `{}`. 끝난 터미널만; 실행 중이면 `ERROR conflict` |
+| `0x07 SET_RESTORE` | 클라이언트 → 키퍼 | `{agent: {kind, resume_id}}`: 재부팅 뒤 이 에이전트를 재개 ID로 다시 띄움(SPEC FR-M12) |
 | `0x81 ATTACHED` | 키퍼 → 클라이언트 | `{proto: 1, epoch, info}`. `info`는 §7.1 announce와 같은 필드 |
 | `0x82 SNAPSHOT` | 키퍼 → 클라이언트 | `u32` JSON 길이, `{offset, size}`, 바이트: `from_offset`이 고리 밖이거나 `epoch`가 다를 때, 고리의 맨 앞부터. `offset`은 그 바이트 다음의 오프셋 |
 | `0x83 OUTPUT` | 키퍼 → 클라이언트 | `u64` 오프셋(이 바이트의 첫 오프셋), 바이트 |
