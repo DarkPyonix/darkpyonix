@@ -1,6 +1,8 @@
 """A stand-in for the VS Code server (OSE, `code serve-web`) in the editor tests (SPEC FR-M9,
 FR-M10). Standard library only.
 
+Every invocation appends the names of its environment variables to `<data>/env.jsonl`.
+
 Server mode (`--socket-path`, or `--host --port --connection-token-file` for loopback): appends its argv to `<data>/starts.jsonl`, writes its pid to
 `<data>/pid`, and answers HTTP on the Unix socket. A GET answers 200 with the path and headers it
 saw and logs the request to `<data>/requests.jsonl`; a request with `Upgrade` answers 101 and then
@@ -34,6 +36,10 @@ os.makedirs(data, exist_ok=True)
 def append(name, line):
     with open(os.path.join(data, name), "a") as f:
         f.write(line + "\n")
+
+
+# Every start, server or CLI, records the names of the variables it inherited (SPEC FR-M9, #176).
+append("env.jsonl", json.dumps(sorted(os.environ)))
 
 
 if arg("--install-extension"):
