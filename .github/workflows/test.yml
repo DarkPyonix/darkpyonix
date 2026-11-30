@@ -98,13 +98,16 @@ jobs:
         shell: pwsh
         run: |
           # The real-pipe tests must run on Windows; a skip there is a failure.
-          python -m pytest -rs -p no:cacheprovider tests/test_fr_a1_windows_pipe.py tests/test_fr_k9_windows_handoff.py tests/test_nfr_k2_stdlib_only.py 2>&1 | Tee-Object -FilePath pytest-win.log
+          python -m pytest -rs -p no:cacheprovider tests/test_fr_a1_windows_pipe.py tests/test_fr_k9_windows_handoff.py tests/test_fr_m11_term_keeper_windows.py tests/test_nfr_k2_stdlib_only.py 2>&1 | Tee-Object -FilePath pytest-win.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Select-String -Path pytest-win.log -Pattern "needs a Windows named pipe") {
             Write-Error "real Windows pipe tests were skipped"; exit 1
           }
           if (Select-String -Path pytest-win.log -Pattern "SKIPPED.*k9") {
             Write-Error "the Windows handoff test was skipped"; exit 1
+          }
+          if (Select-String -Path pytest-win.log -Pattern "Windows ConPTY keeper") {
+            Write-Error "the Windows terminal keeper tests were skipped"; exit 1
           }
 
   rust-windows:
