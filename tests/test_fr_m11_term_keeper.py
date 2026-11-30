@@ -258,3 +258,47 @@ def test_fr_m12_a_shell_the_user_exits_is_not_restored(term_home, scratch):
         time.sleep(0.1)
     c.close()
     assert not os.path.exists(_term.restore_path(info["term_id"]))
+
+
+def test_fr_m11_term_attach_types_into_the_terminal_and_detaches_with_ctrl_bracket(term_home, scratch):
+    import pty
+    import select
+    info = _term.new(["/bin/sh"], cwd=scratch)
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            code = _term.main(["attach", info["term_id"]])
+        except BaseException as e:
+            os.write(2, ("attach failed: %r\n" % e).encode())
+            code = 99
+        os._exit(code)
+    seen = b""
+
+    def read_for(needle, timeout=10.0):
+        nonlocal seen
+        deadline = time.monotonic() + timeout
+        while needle not in seen and time.monotonic() < deadline:
+            r, _, _ = select.select([fd], [], [], 0.2)
+            if r:
+                try:
+                    seen += os.read(fd, 65536)
+                except OSError:
+                    break
+        return needle in seen
+
+    read_for(b"$ ", timeout=5.0)
+    os.write(fd, b"echo att-$((1+2))\n")
+    assert read_for(b"att-3"), seen
+    os.write(fd, b"\x1d")  # Ctrl-]
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        read_for(b"\x00", timeout=0.2)
+    else:
+        os.kill(pid, signal.SIGKILL)
+        raise AssertionError("attach did not detach: %r" % seen)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+    # The terminal itself is still running.
+    assert [t["state"] for t in _term.list_terms() if t["term_id"] == info["term_id"]] == ["running"]

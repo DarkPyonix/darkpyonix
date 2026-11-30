@@ -297,6 +297,68 @@ def remove(term_id: str) -> None:
         c.close()
 
 
+DETACH_KEY = b"\x1d"  # Ctrl-]
+
+
+def attach(term_id: str) -> int:
+    """Attach this terminal to the persistent one until Ctrl-] (FR-M11). The keeper's output
+    goes to stdout, stdin goes to the shell, and this terminal's size follows. Detaching, or the
+    connection ending, leaves the persistent terminal as it is."""
+    import termios
+    import tty
+    info = _find(term_id)
+    c = Client(info["control"])
+    stdin, stdout = 0, 1
+    is_tty = os.isatty(stdin)
+    saved = termios.tcgetattr(stdin) if is_tty else None
+
+    def follow_size(*_: Any) -> None:
+        try:
+            size = os.get_terminal_size(stdout)
+            c.resize(size.lines, size.columns)
+        except OSError:
+            pass
+
+    if is_tty:
+        tty.setraw(stdin)
+        follow_size()
+        signal.signal(signal.SIGWINCH, follow_size)
+    sel = selectors.DefaultSelector()
+    sel.register(stdin, selectors.EVENT_READ, "in")
+    sel.register(c.sock, selectors.EVENT_READ, "keeper")
+    try:
+        while True:
+            for key, _ in sel.select(timeout=1.0):
+                if key.data == "in":
+                    data = os.read(stdin, 65536)
+                    if not data:
+                        return 0
+                    if DETACH_KEY in data:
+                        before = data.split(DETACH_KEY, 1)[0]
+                        if before:
+                            c.input(before)
+                        return 0
+                    c.input(data)
+                else:
+                    while True:
+                        got = c.next(timeout=0.05)
+                        if got is None:
+                            break
+                        kind, body = got
+                        if kind in (OUTPUT, SNAPSHOT):
+                            os.write(stdout, body["data"])
+                        if not c.buf:
+                            break
+    except TermError as e:
+        if e.code == "closed":
+            return 0
+        raise
+    finally:
+        if saved is not None:
+            termios.tcsetattr(stdin, termios.TCSADRAIN, saved)
+        c.close()
+
+
 # ---------------------------------------------------------------- CLI backend
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -318,6 +380,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_kill = sub.add_parser("kill")
     p_kill.add_argument("term_id")
     p_kill.add_argument("--signal")
+    p_attach = sub.add_parser("attach")
+    p_attach.add_argument("term_id")
     p_rm = sub.add_parser("rm")
     p_rm.add_argument("term_id")
     sub.add_parser("restore")
@@ -341,6 +405,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif a.cmd == "kill":
             sig = getattr(signal, a.signal) if a.signal and hasattr(signal, a.signal) else (int(a.signal) if a.signal else None)
             kill(a.term_id, sig)
+        elif a.cmd == "attach":
+            return attach(a.term_id)
         elif a.cmd == "rm":
             remove(a.term_id)
         elif a.cmd == "restore":
