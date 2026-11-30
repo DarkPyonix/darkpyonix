@@ -3,7 +3,8 @@
 
 ``python -m darkpyonix._term new|list|kill|rm|restore ...`` prints JSON.
 
-POSIX only for now. Standard library only; Python 3.8+.
+POSIX talks to the keeper over a Unix socket, Windows over its named pipe. Standard library only;
+Python 3.8+.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -77,13 +79,28 @@ def _launch(spec: Dict[str, Any], env: Optional[Dict[str, str]], python: Optiona
     os.makedirs(terms_dir(), mode=0o700, exist_ok=True)
     log = open(os.path.join(terms_dir(), spec["term_id"] + ".log"), "ab")
     try:
-        subprocess.Popen(
-            [python or sys.executable, "-c", code, json.dumps(spec)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
-            cwd=spec.get("cwd") or None, env=env, start_new_session=True, close_fds=True,
-        )
+        kwargs = {}  # type: Dict[str, Any]
+        if os.name == "nt":
+            # Out of the caller's console and job, so ending the manager's task leaves it (FR-M7).
+            kwargs["creationflags"] = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
+        else:
+            kwargs["start_new_session"] = True
+        args = [python or sys.executable, "-c", code, json.dumps(spec)]
+        try:
+            subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
+                             cwd=spec.get("cwd") or None, env=env, close_fds=True, **kwargs)
+        except PermissionError:
+            if os.name != "nt":
+                raise
+            # A job that forbids breakaway: the keeper still outlives its caller, not that job.
+            kwargs["creationflags"] &= ~CREATE_BREAKAWAY_FROM_JOB
+            subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
+                             cwd=spec.get("cwd") or None, env=env, close_fds=True, **kwargs)
     finally:
         log.close()
+
+
+DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP, CREATE_BREAKAWAY_FROM_JOB = 0x8, 0x200, 0x01000000
 
 
 def _wait_started(term_id: str) -> Dict[str, Any]:
@@ -174,15 +191,30 @@ def restore_all(python: Optional[str] = None) -> List[Dict[str, Any]]:
 
 # ---------------------------------------------------------------- the keeper socket
 
+def _connect(control: str, timeout: float) -> Any:
+    """A socket, or on Windows a ``_winpipe.PipeSocket`` with the same calls."""
+    from darkpyonix import _winpipe
+    if _winpipe.is_pipe_name(control):
+        pipe = _winpipe.connect_client(control, timeout)
+        if not _winpipe.same_server_account(pipe):
+            pipe.close()
+            raise TermError("forbidden", "the pipe %s is served by another account" % control)
+        sock = _winpipe.PipeSocket(pipe)  # type: Any
+    else:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect(control)
+    sock.settimeout(timeout)
+    return sock
+
+
 class Client:
     """One connection to a keeper (PROTOCOL §7.2). ``next`` yields ``(kind, body)``; output and
     snapshot bodies are ``{"offset", "data"}`` and advance :attr:`offset`."""
 
     def __init__(self, control: str, from_offset: Optional[int] = None,
                  epoch: Optional[str] = None, timeout: float = 5.0) -> None:
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(timeout)
-        self.sock.connect(control)
+        self.sock = _connect(control, timeout)
         self.buf = b""
         self.offset = 0
         hello = {"proto": PROTO}  # type: Dict[str, Any]
@@ -304,10 +336,12 @@ def attach(term_id: str) -> int:
     """Attach this terminal to the persistent one until Ctrl-] (FR-M11). The keeper's output
     goes to stdout, stdin goes to the shell, and this terminal's size follows. Detaching, or the
     connection ending, leaves the persistent terminal as it is."""
-    import termios
-    import tty
     info = _find(term_id)
     c = Client(info["control"])
+    if os.name == "nt" or not os.isatty(0):
+        return _attach_threaded(c)
+    import termios
+    import tty
     stdin, stdout = 0, 1
     is_tty = os.isatty(stdin)
     saved = termios.tcgetattr(stdin) if is_tty else None
@@ -357,6 +391,80 @@ def attach(term_id: str) -> int:
         if saved is not None:
             termios.tcsetattr(stdin, termios.TCSADRAIN, saved)
         c.close()
+
+
+def _attach_threaded(c: Client) -> int:
+    """``attach`` where stdin cannot be selected (Windows) or is not a terminal: one thread sends
+    stdin to the shell, this one writes the output and follows the console's size."""
+    stdin, stdout = 0, 1
+    restore = _console_vt_mode() if os.name == "nt" else None
+    done = threading.Event()
+
+    def pump_input() -> None:
+        try:
+            while not done.is_set():
+                data = os.read(stdin, 65536)
+                if not data:
+                    break
+                if DETACH_KEY in data:
+                    before = data.split(DETACH_KEY, 1)[0]
+                    if before:
+                        c.input(before)
+                    break
+                c.input(data)
+        except (OSError, TermError):
+            pass
+        done.set()
+
+    threading.Thread(target=pump_input, name="dkp-attach-in", daemon=True).start()
+    size = None
+    try:
+        while not done.is_set():
+            try:
+                now = os.get_terminal_size(stdout)
+                if now != size:
+                    size = now
+                    c.resize(now.lines, now.columns)
+            except OSError:
+                pass
+            got = c.next(timeout=0.2)
+            if got is None:
+                continue
+            kind, body = got
+            if kind in (OUTPUT, SNAPSHOT):
+                os.write(stdout, body["data"])
+        return 0
+    except TermError as e:
+        if e.code == "closed":
+            return 0
+        raise
+    finally:
+        done.set()
+        if restore is not None:
+            restore()
+        c.close()
+
+
+def _console_vt_mode() -> Any:  # pragma: no cover - needs Windows
+    """Put the Windows console in raw VT mode; returns the function that puts it back, or None."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    h_in, h_out = k32.GetStdHandle(-10), k32.GetStdHandle(-11)
+    old_in, old_out = wintypes.DWORD(), wintypes.DWORD()
+    if not k32.GetConsoleMode(h_in, ctypes.byref(old_in)):
+        return None  # stdin is a pipe or a file
+    k32.GetConsoleMode(h_out, ctypes.byref(old_out))
+    ENABLE_PROCESSED_INPUT, ENABLE_LINE_INPUT, ENABLE_ECHO_INPUT = 0x1, 0x2, 0x4
+    ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x200, 0x4
+    raw = (old_in.value & ~(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)) | ENABLE_VIRTUAL_TERMINAL_INPUT
+    k32.SetConsoleMode(h_in, raw)
+    k32.SetConsoleMode(h_out, old_out.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+
+    def put_back() -> None:
+        k32.SetConsoleMode(h_in, old_in.value)
+        k32.SetConsoleMode(h_out, old_out.value)
+    return put_back
 
 
 # ---------------------------------------------------------------- CLI backend

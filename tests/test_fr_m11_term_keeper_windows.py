@@ -1,0 +1,168 @@
+"""FR-M11, FR-M12 on Windows: the ConPTY keeper in a job object, on a user-only named pipe
+(PROTOCOL §7, INTENT D28)."""
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from darkpyonix import _term
+
+pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows ConPTY keeper")
+
+CMD = os.environ.get("COMSPEC") or "cmd.exe"
+
+
+@pytest.fixture
+def term_home(dp_home, monkeypatch):
+    monkeypatch.delenv("DARKPYONIX_DISCOVERY", raising=False)
+    yield
+    for t in _term.list_terms():
+        try:
+            _term.kill(t["term_id"])
+        except _term.TermError:
+            pass
+    time.sleep(0.5)
+    for t in _term.list_terms():
+        for pid in (t.get("child_pid"), t["pid"]):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except (OSError, TypeError):
+                pass
+
+
+def _read_until(client, needle, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    seen = b""
+    while time.monotonic() < deadline:
+        frame = client.next(timeout=max(0.05, deadline - time.monotonic()))
+        if frame is None:
+            continue
+        kind, body = frame
+        if kind in (_term.OUTPUT, _term.SNAPSHOT):
+            seen += body["data"]
+            if needle in seen:
+                return seen
+    raise AssertionError("never saw %r in %r" % (needle, seen))
+
+
+def _state(term_id, want, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    found = []
+    while time.monotonic() < deadline:
+        found = [t for t in _term.list_terms() if t["term_id"] == term_id]
+        if found and found[0]["state"] == want:
+            return found[0]
+        time.sleep(0.2)
+    raise AssertionError("%s never became %s: %r" % (term_id, want, found))
+
+
+def test_fr_m11_windows_keeper_announces_a_user_pipe(term_home, scratch):
+    info = _term.new(None, cwd=scratch, tags={"profile": "persistent"})
+    assert info["control"].lower().startswith("\\\\.\\pipe\\darkpyonix-")
+    assert info["state"] == "running" and info["tags"] == {"profile": "persistent"}
+    assert info["term_id"] in [t["term_id"] for t in _term.list_terms()]
+
+
+def test_fr_m11_windows_two_clients_share_output_and_input(term_home, scratch):
+    info = _term.new([CMD], cwd=scratch)
+    a = _term.Client(info["control"])
+    b = _term.Client(info["control"])
+    a.input(b"echo sha^red-42\r\n")  # the caret keeps the typed line from matching the needle
+    _read_until(a, b"shared-42")
+    _read_until(b, b"shared-42")
+    a.close()
+    b.close()
+
+
+def test_fr_m11_windows_exited_terminal_keeps_its_code(term_home, scratch):
+    info = _term.new([CMD, "/c", "echo bye-now& exit 3"], cwd=scratch, kind="command")
+    done = _state(info["term_id"], "exited")
+    assert done["exit"]["code"] == 3
+    c = _term.Client(info["control"])
+    _read_until(c, b"bye-now")
+    c.close()
+    _term.remove(info["term_id"])
+
+
+def test_fr_m11_windows_kill_ends_the_job(term_home, scratch):
+    info = _term.new([CMD], cwd=scratch)
+    _term.kill(info["term_id"])
+    _state(info["term_id"], "exited")
+    assert not os.path.exists(_term.restore_path(info["term_id"]))
+
+
+def test_fr_m11_windows_code_cli_pipe_relays_to_the_current_editor_server(term_home, scratch):
+    from darkpyonix import _home, _winpipe
+    info = _term.new([CMD], cwd=scratch)
+    c = _term.Client(info["control"])
+    c.input(b"echo hook=%VSCODE_IPC_HOOK_CLI%\r\n")
+    seen = _read_until(c, b"pipe\\darkpyonix-")
+    hook = "\\\\.\\pipe\\" + seen.split(b"hook=\\\\.\\pipe\\")[-1].split(b"\r")[0].strip().decode()
+    # A stand-in editor server that answers each connection with its name.
+    target = _winpipe.pipe_name(_home.user_tag(), "frm11-editor")
+
+    def answer(sock):
+        def run():
+            data = sock.recv(100)
+            sock.sendall(b"editor:" + data)
+            sock.close()
+        threading.Thread(target=run, daemon=True).start()
+
+    server = _winpipe.PipeListener(target, answer)
+    server.start()
+    try:
+        c.set_cli_hook(target)
+        time.sleep(0.5)
+        pipe = _winpipe.connect_client(hook, 5.0)
+        pipe.write(b"open x")
+        got = b""
+        deadline = time.monotonic() + 5
+        while b"editor:open x" not in got and time.monotonic() < deadline:
+            more = pipe.read(100, 1.0)
+            if not more:
+                break
+            got += more
+        pipe.close()
+        assert got == b"editor:open x"
+    finally:
+        server.stop()
+        c.close()
+
+
+def test_fr_m12_windows_shell_comes_back_after_a_reboot(term_home, scratch):
+    info = _term.new(None, cwd=scratch, tags={"label": "work"})
+    assert os.path.exists(_term.restore_path(info["term_id"]))
+    for pid in (info["child_pid"], info["pid"]):
+        os.kill(pid, signal.SIGTERM)  # TerminateProcess, as at a shutdown
+    time.sleep(_term.QUERY_GRACE + 1.0)
+    restored = _term.restore_all()
+    assert [t["term_id"] for t in restored] == [info["term_id"]]
+    again = _state(info["term_id"], "running")
+    assert again["tags"] == {"label": "work"} and again.get("restored_at")
+
+
+def test_fr_m11_windows_term_attach_types_and_detaches_with_ctrl_bracket(term_home, scratch):
+    info = _term.new([CMD], cwd=scratch)
+    from conftest import SRC_ROOT
+    env = dict(os.environ, PYTHONPATH=SRC_ROOT)
+    p = subprocess.Popen([sys.executable, "-c", "import sys; from darkpyonix import _term; "
+                          "sys.exit(_term.main(['attach', %r]))" % info["term_id"]],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, cwd=scratch)
+    out = []
+    reader = threading.Thread(target=lambda: out.append(p.stdout.read()), daemon=True)
+    reader.start()
+    p.stdin.write(b"echo att^ach-3\r\n")
+    p.stdin.flush()
+    time.sleep(3.0)
+    p.stdin.write(b"\x1d")
+    p.stdin.flush()
+    assert p.wait(timeout=15) == 0
+    reader.join(5)
+    assert b"attach-3" in b"".join(out)
+    assert _state(info["term_id"], "running")
