@@ -13,6 +13,12 @@ async function setup(visibility = "private") {
   const notebook = await created.json() as any;
   return { deps, cookie, notebook, id: notebook.notebook_id as string, path: `/notebooks/${notebook.notebook_id}` };
 }
+/** The local rate limiter counts in fixed 60 s windows aligned to the wall clock. A burst that
+ * crossed a boundary would start a new count, so each burst starts with `needMs` of its window left. */
+async function freshWindow(needMs = 15_000, periodMs = 60_000) {
+  const left = periodMs - (Date.now() % periodMs);
+  if (left < needMs) await new Promise(r => setTimeout(r, left + 50));
+}
 type S = Awaited<ReturnType<typeof setup>>;
 const bytes = (n: number) => new Blob([new Uint8Array(n).fill(97)]);
 function form(source: Blob = new Blob(["# %%\n"]), run?: Blob, pad?: Blob) {
@@ -78,21 +84,24 @@ describe("rate limits", () => {
   it("test_fr_h19_rate_limits", async () => {
     const s = await setup();
     const statuses: number[] = [];
+    await freshWindow();
     for (let i = 0; i < 11; i++) statuses.push((await push(s)).status);
     expect(statuses.slice(0, 10).every(x => x === 201)).toBe(true);
     expect(statuses[10]).toBe(429);
     const c = await setup(); // setup created 1 notebook for this fresh account
     const created: number[] = [];
+    await freshWindow();
     for (let i = 0; i < 10; i++) created.push((await call(c.deps, "POST", "/notebooks", { cookie: c.cookie, json: { title: "n" } })).status);
     expect(created.filter(x => x === 429).length).toBeGreaterThan(0);
     const pub = await setup("public"), headers = { "cf-connecting-ip": `reader-${crypto.randomUUID()}` };
     const reads: number[] = [];
+    await freshWindow();
     for (let i = 0; i < 301; i++) reads.push((await call(pub.deps, "GET", pub.path, { headers })).status);
     expect(reads.slice(0, 300).every(x => x === 200)).toBe(true);
     expect(reads[300]).toBe(429);
     // signed-in reads are not anonymous reads
     expect((await call(pub.deps, "GET", pub.path, { headers, cookie: pub.cookie })).status).toBe(200);
-  });
+  }, 120_000);
 });
 
 describe("anonymous list reads", () => {
@@ -102,12 +111,13 @@ describe("anonymous list reads", () => {
     expect((await call(deps, "POST", "/notebooks", { cookie, json: { title: "Public", visibility: "public" } })).status).toBe(201);
     const headers = { "cf-connecting-ip": `lister-${crypto.randomUUID()}` };
     const reads: number[] = [];
+    await freshWindow();
     for (let i = 0; i < 301; i++) reads.push((await call(deps, "GET", `/users/${login}/notebooks`, { headers })).status);
     expect(reads.slice(0, 300).every(x => x === 200)).toBe(true);
     expect(reads[300]).toBe(429);
     // signed-in reads are not anonymous reads
     expect((await call(deps, "GET", `/users/${login}/notebooks`, { headers, cookie })).status).toBe(200);
-  });
+  }, 120_000);
 });
 
 describe("report and takedown", () => {
