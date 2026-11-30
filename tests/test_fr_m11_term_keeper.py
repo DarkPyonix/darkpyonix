@@ -1,0 +1,260 @@
+"""FR-M11, FR-M12: persistent terminal keepers found by discovery, and their restore after a
+reboot (PROTOCOL §7, INTENT D28). POSIX here; the Windows keeper has its own tests."""
+from __future__ import annotations
+
+import json
+import os
+import signal
+import sys
+import time
+
+import pytest
+
+from darkpyonix import _home
+from darkpyonix import _term
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX PTY keeper")
+
+
+@pytest.fixture
+def term_home(dp_home, monkeypatch):
+    monkeypatch.delenv("DARKPYONIX_DISCOVERY", raising=False)
+    started = []
+    yield started
+    for t in _term.list_terms():
+        _term.kill(t["term_id"], sig=signal.SIGKILL)
+    for t in _term.list_terms():
+        try:
+            os.kill(t["pid"], signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _sh(scratch, script):
+    return ["/bin/sh", "-c", script]
+
+
+def _read_until(client, needle, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    seen = b""
+    while time.monotonic() < deadline:
+        frame = client.next(timeout=deadline - time.monotonic())
+        if frame is None:
+            continue
+        kind, body = frame
+        if kind in (_term.OUTPUT, _term.SNAPSHOT):
+            seen += body["data"]
+            if needle in seen:
+                return seen
+    raise AssertionError("never saw %r in %r" % (needle, seen))
+
+
+def test_fr_m11_term_new_prints_the_announce_and_list_shows_it(term_home, scratch):
+    info = _term.new(["/bin/sh"], cwd=scratch, project=scratch, tags={"profile": "persistent"})
+    assert info["op"] == "term" and info["term_id"].startswith("t_")
+    assert info["state"] == "running" and info["cwd"] == scratch
+    assert info["tags"] == {"profile": "persistent"}
+    ids = [t["term_id"] for t in _term.list_terms()]
+    assert info["term_id"] in ids
+    assert [t["term_id"] for t in _term.list_terms(project=scratch)] == [info["term_id"]]
+
+
+def test_fr_m11_two_clients_share_output_offsets_and_input(term_home, scratch):
+    info = _term.new(["/bin/sh"], cwd=scratch)
+    a = _term.Client(info["control"])
+    b = _term.Client(info["control"])
+    for c in (a, b):
+        assert c.attached["epoch"]
+    a.input(b"echo shared-$((40+2))\n")
+    seen_a = _read_until(a, b"shared-42")
+    seen_b = _read_until(b, b"shared-42")
+    assert b"shared-42" in seen_a and b"shared-42" in seen_b
+    assert a.offset == b.offset
+    a.close()
+    b.close()
+
+
+def test_fr_m11_from_offset_resumes_after_a_detach(term_home, scratch):
+    info = _term.new(["/bin/sh"], cwd=scratch)
+    a = _term.Client(info["control"])
+    a.input(b"echo one-$((10+1))\n")
+    _read_until(a, b"one-11")
+    offset, epoch = a.offset, a.attached["epoch"]
+    a.close()
+    b = _term.Client(info["control"])
+    b.input(b"echo two-$((20+2))\n")
+    _read_until(b, b"two-22")
+    b.close()
+    c = _term.Client(info["control"], from_offset=offset, epoch=epoch)
+    seen = _read_until(c, b"two-22")
+    assert b"one-11" not in seen
+    c.close()
+
+
+def test_fr_m11_keeper_survives_the_manager_and_its_service(term_home, scratch):
+    # The keeper is its own session leader: nothing of the caller's process group reaches it.
+    info = _term.new(["/bin/sh"], cwd=scratch)
+    assert os.getpgid(info["pid"]) == info["pid"]
+    assert os.getsid(info["pid"]) == info["pid"]
+    assert os.getpgid(info["pid"]) != os.getpgid(0)
+
+
+def test_fr_m11_exited_terminal_keeps_code_and_output_until_rm(term_home, scratch):
+    info = _term.new(_sh(scratch, "echo bye-now; exit 3"), cwd=scratch, kind="command")
+    tid = info["term_id"]
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        found = [t for t in _term.list_terms() if t["term_id"] == tid]
+        if found and found[0]["state"] == "exited":
+            break
+        time.sleep(0.2)
+    assert found[0]["exit"]["code"] == 3
+    c = _term.Client(info["control"])
+    _read_until(c, b"bye-now")
+    c.close()
+    _term.remove(tid)
+    time.sleep(0.5)
+    assert tid not in [t["term_id"] for t in _term.list_terms()]
+
+
+def test_fr_m11_rm_refuses_a_running_terminal(term_home, scratch):
+    info = _term.new(["/bin/sh"], cwd=scratch)
+    with pytest.raises(_term.TermError) as e:
+        _term.remove(info["term_id"])
+    assert e.value.code == "conflict"
+
+
+def test_fr_m11_kill_ends_the_process_group(term_home, scratch):
+    info = _term.new(_sh(scratch, "sleep 300 & echo child=$!; wait"), cwd=scratch)
+    c = _term.Client(info["control"])
+    seen = _read_until(c, b"child=")
+    child = int(seen.split(b"child=")[1].split()[0])
+    c.close()
+    _term.kill(info["term_id"])
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child, 0)
+        except OSError:
+            break
+        time.sleep(0.2)
+    else:
+        raise AssertionError("background child %d outlived kill" % child)
+
+
+def test_fr_m11_code_cli_follows_the_current_editor_server(term_home, scratch):
+    info = _term.new(_sh(scratch, 'echo hook=$VSCODE_IPC_HOOK_CLI; exec /bin/sh'), cwd=scratch)
+    c = _term.Client(info["control"])
+    seen = _read_until(c, b"hook=")
+    hook = seen.split(b"hook=")[1].split()[0].decode()
+    assert hook.startswith(_home.sockets_dir())
+    first = os.path.join(scratch, "editor-1.sock")
+    second = os.path.join(scratch, "editor-2.sock")
+    c.set_cli_hook(first)
+    deadline = time.monotonic() + 5
+    while os.path.realpath(hook) != os.path.realpath(first) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert os.readlink(hook) == first
+    c.set_cli_hook(second)
+    deadline = time.monotonic() + 5
+    while os.readlink(hook) != second and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert os.readlink(hook) == second
+    c.close()
+
+
+def test_fr_m11_keeper_imports_the_standard_library_only():
+    import ast
+    import darkpyonix._term_keeper as keeper
+    for module in (keeper, _term):
+        tree = ast.parse(open(module.__file__).read())
+        for node in ast.walk(tree):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                names = [node.module or ""]
+            for name in names:
+                top = name.split(".")[0]
+                assert top == "darkpyonix" or top in getattr(sys, "stdlib_module_names", {top}), name
+
+
+# ---------------------------------------------------------------- FR-M12: restore after reboot
+
+def _simulate_reboot(info):
+    """Everything dies at once, as at a reboot: the shell and the keeper, by SIGKILL."""
+    os.killpg(info["child_pid"], signal.SIGKILL)
+    os.kill(info["pid"], signal.SIGKILL)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(info["pid"], 0)
+        except OSError:
+            break
+        time.sleep(0.05)
+    time.sleep(_term.QUERY_GRACE)
+
+
+def test_fr_m12_shell_terminals_come_back_with_their_id_and_cwd(term_home, scratch):
+    info = _term.new(None, cwd=scratch, project=scratch, tags={"label": "work"})
+    _simulate_reboot(info)
+    restored = _term.restore_all()
+    assert [t["term_id"] for t in restored] == [info["term_id"]]
+    again = [t for t in _term.list_terms() if t["term_id"] == info["term_id"]][0]
+    assert again["cwd"] == scratch and again["tags"] == {"label": "work"}
+    assert again["state"] == "running" and again.get("restored_at")
+    c = _term.Client(again["control"])
+    seen = _read_until(c, "재시작 후 복원됨".encode("utf-8"))
+    c.input(b"pwd\n")
+    seen = _read_until(c, os.path.realpath(scratch).encode())
+    c.close()
+
+
+def test_fr_m12_agent_terminal_is_relaunched_with_its_resume_id(term_home, scratch, monkeypatch):
+    bin_dir = os.path.join(scratch, "bin")
+    os.makedirs(bin_dir)
+    fake = os.path.join(bin_dir, "claude")
+    with open(fake, "w") as f:
+        f.write('#!/bin/sh\necho "fake-claude $*"\nexec /bin/sh\n')
+    os.chmod(fake, 0o755)
+    monkeypatch.setenv("PATH", bin_dir + os.pathsep + os.environ["PATH"])
+    info = _term.new([fake], cwd=scratch, kind="agent")
+    c = _term.Client(info["control"])
+    c.set_restore({"kind": "claude", "resume_id": "abc-123"})
+    c.close()
+    time.sleep(0.3)
+    _simulate_reboot(info)
+    _term.restore_all()
+    again = [t for t in _term.list_terms() if t["term_id"] == info["term_id"]][0]
+    c = _term.Client(again["control"])
+    _read_until(c, b"fake-claude --resume abc-123")
+    c.close()
+
+
+def test_fr_m12_command_terminals_are_not_rerun(term_home, scratch):
+    info = _term.new(["/bin/sh"], cwd=scratch, kind="command")
+    _simulate_reboot(info)
+    assert _term.restore_all() == []
+    assert info["term_id"] not in [t["term_id"] for t in _term.list_terms()]
+
+
+def test_fr_m12_restore_file_holds_no_environment(term_home, scratch, monkeypatch):
+    monkeypatch.setenv("FRM12_SECRET_TOKEN", "do-not-store")
+    info = _term.new(None, cwd=scratch, env={"FRM12_EXTRA": "also-not"})
+    path = _term.restore_path(info["term_id"])
+    text = open(path).read()
+    assert "do-not-store" not in text and "also-not" not in text
+    data = json.loads(text)
+    assert set(data) <= {"format", "term_id", "kind", "cwd", "project", "title", "tags", "size", "agent"}
+    assert oct(os.stat(path).st_mode & 0o777) == oct(0o600)
+
+
+def test_fr_m12_a_shell_the_user_exits_is_not_restored(term_home, scratch):
+    info = _term.new(None, cwd=scratch)
+    c = _term.Client(info["control"])
+    c.input(b"exit 0\n")
+    deadline = time.monotonic() + 10
+    while os.path.exists(_term.restore_path(info["term_id"])) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    c.close()
+    assert not os.path.exists(_term.restore_path(info["term_id"]))
