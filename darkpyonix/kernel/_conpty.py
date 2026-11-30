@@ -125,6 +125,10 @@ class ConPty:  # pragma: no cover - needs Windows
                                             ct.sizeof(wt.HANDLE), None, None))
         si = a.STARTUPINFOEXW()
         si.StartupInfo.cb = ct.sizeof(a.STARTUPINFOEXW)
+        # Null standard handles: without them the child takes the keeper's redirected ones (NUL and
+        # the log file) instead of the pseudo console's, and a shell reading NUL exits at once.
+        STARTF_USESTDHANDLES = 0x100
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES
         si.lpAttributeList = ct.cast(attrs, ct.c_void_p)
         pi = a.PROCESS_INFORMATION()
         EXTENDED_STARTUPINFO_PRESENT, CREATE_UNICODE_ENVIRONMENT, CREATE_SUSPENDED = 0x80000, 0x400, 0x4
