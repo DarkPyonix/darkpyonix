@@ -183,6 +183,44 @@ fn test_fr_m8_vsc_records_the_users_code_and_downloads_nothing() {
 }
 
 #[test]
+fn test_fr_m10_vsc_install_reads_the_commit_of_the_standalone_cli() {
+    let home = scratch_home("ed-vsc-cli");
+    let code = home.join("fakebin").join("code");
+    executable(
+        &code,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'code 1.149.0 (commit fd90a6de)'; exit 0; fi\n\
+         if [ \"$1\" = serve-web ]; then echo usage; exit 0; fi\nexit 1\n",
+    );
+    let args = |c: &Path| {
+        install(
+            &home,
+            &home,
+            &["--runtime", "vsc", "--accept-server-license-terms", "--code", c.to_str().unwrap()],
+        )
+    };
+    let out = args(&code);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let t = toml(&home);
+    assert!(t.contains("1.149.0") && t.contains("fd90a6de"), "{t}");
+    // Without a commit the manager cannot pin `code serve-web`: nothing is recorded.
+    let home2 = scratch_home("ed-vsc-nocommit");
+    let bare = home2.join("fakebin").join("code");
+    executable(
+        &bare,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.106.0; exit 0; fi\n\
+         if [ \"$1\" = serve-web ]; then echo usage; exit 0; fi\nexit 1\n",
+    );
+    let out = install(
+        &home2,
+        &home2,
+        &["--runtime", "vsc", "--accept-server-license-terms", "--code", bare.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("commit"), "{}", text(&out.stderr));
+    assert!(!home2.join("editor.toml").exists());
+}
+
+#[test]
 fn test_fr_m8_vsc_without_code_is_an_error() {
     let home = scratch_home("ed-nocode");
     let out = install(

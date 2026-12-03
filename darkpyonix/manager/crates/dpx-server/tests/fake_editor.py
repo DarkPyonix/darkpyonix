@@ -15,6 +15,11 @@ exits 1 with a message). A path ending in `.vsix` is unpacked like the real serv
 `extension/package.json` goes to `<data>/extensions/<publisher.name>-<version>/` and the id is
 registered in `installed.txt`; a folder written there by anything else is never listed. `--uninstall-extension X` removes X from it (an id starting with
 `stuck.` exits 1); `--list-extensions --show-versions` prints `id@version` lines from it.
+
+`code serve-web` (first argument `serve-web`, as the fake Microsoft `code` passes it) has no
+extension CLI, as the real one: any extension flag exits 2. Started with `--cli-data-dir D
+--commit-id C`, its first request "fetches" the server as the real one does: it writes
+`D/serve-web/C/bin/code-server`, a script that runs this fake in CLI mode (SPEC FR-M10).
 """
 
 import json
@@ -28,6 +33,12 @@ def arg(name):
     argv = sys.argv[1:]
     return argv[argv.index(name) + 1] if name in argv else None
 
+
+EXTENSION_FLAGS = ("--install-extension", "--uninstall-extension", "--list-extensions")
+if sys.argv[1:2] == ["serve-web"] and any(f in sys.argv for f in EXTENSION_FLAGS):
+    flag = next(f for f in EXTENSION_FLAGS if f in sys.argv)
+    sys.stderr.write("error: unexpected argument '%s' found\n" % flag)
+    sys.exit(2)
 
 data = arg("--server-data-dir") or "."
 os.makedirs(data, exist_ok=True)
@@ -101,6 +112,29 @@ if os.path.exists(crash):
     os.remove(crash)
     sys.exit(3)
 
+cli_data_dir = arg("--cli-data-dir")
+commit_id = arg("--commit-id")
+
+
+def fetch_server():
+    """Writes the server of `commit_id` into the CLI data dir once, complete or not at all."""
+    if not (cli_data_dir and commit_id):
+        return
+    target = os.path.join(cli_data_dir, "serve-web", commit_id)
+    if os.path.isdir(target):
+        return
+    staging = target + ".staging-%d" % os.getpid()
+    os.makedirs(os.path.join(staging, "bin"), exist_ok=True)
+    entry = os.path.join(staging, "bin", "code-server")
+    with open(entry, "w") as f:
+        f.write("#!/bin/sh\nexec '%s' '%s' \"$@\"\n" % (sys.executable, os.path.abspath(__file__)))
+    os.chmod(entry, 0o755)
+    try:
+        os.rename(staging, target)
+    except OSError:
+        pass
+
+
 socket_path = arg("--socket-path")
 token_file = arg("--connection-token-file")
 token = open(token_file).read().strip() if token_file else None
@@ -137,6 +171,7 @@ class Handler(socketserver.StreamRequestHandler):
                 self.wfile.flush()
                 continue
             append("requests.jsonl", json.dumps({"method": method, "path": path, "headers": headers}))
+            fetch_server()
             if "upgrade" in headers:
                 self.wfile.write(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: "
                                  + headers["upgrade"].encode() + b"\r\n\r\n")

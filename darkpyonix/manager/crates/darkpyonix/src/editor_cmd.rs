@@ -277,6 +277,22 @@ fn on_path(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// The version and commit `code --version` prints: the desktop `code` prints them on its first two
+/// lines, the standalone VS Code CLI as `code <version> (commit <commit>)` (FR-M10).
+fn code_version(text: &str) -> Option<(String, String)> {
+    let mut lines = text.lines().map(str::trim);
+    let first = lines.next()?;
+    let (version, commit) = match first.strip_prefix("code ") {
+        Some(rest) => {
+            let (version, tail) = rest.split_once(" (commit ")?;
+            (version.trim(), tail.strip_suffix(')')?.trim())
+        }
+        None => (first, lines.next()?),
+    };
+    let hex = !commit.is_empty() && commit.chars().all(|c| c.is_ascii_hexdigit());
+    (!version.is_empty() && hex).then(|| (version.to_string(), commit.to_string()))
+}
+
 fn find_vsc(given: Option<PathBuf>) -> Result<VscInstall, Fail> {
     let code = match given {
         Some(p) => p,
@@ -299,9 +315,12 @@ fn find_vsc(given: Option<PathBuf>) -> Result<VscInstall, Fail> {
         return Err(fail(format!("{} --version failed", code.display())));
     }
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let mut lines = text.lines();
-    let version = lines.next().unwrap_or_default().trim().to_string();
-    let commit = lines.next().unwrap_or_default().trim().to_string();
+    let Some((version, commit)) = code_version(&text) else {
+        return Err(fail(format!(
+            "cannot read the commit from `{} --version`; the manager pins `code serve-web` to it",
+            code.display()
+        )));
+    };
     let help = std::process::Command::new(&code)
         .args(["serve-web", "--help"])
         .output()

@@ -723,6 +723,328 @@ async fn test_fr_m10_ose_turns_off_extension_signature_checks() {
     assert_eq!(user["editor.tabSize"], 2);
 }
 
+/// Installs a fake Microsoft `code` as the `vsc` runtime of `home`.
+fn add_vsc(home: &Path) {
+    let code = home.join("bin").join("code");
+    std::fs::create_dir_all(code.parent().unwrap()).unwrap();
+    std::fs::write(
+        &code,
+        format!("#!/bin/sh\nexec python3 '{}' \"$@\"\n", fake_script().display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&code, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = EditorConfig::load(home).unwrap();
+    cfg.vsc = Some(editor::VscInstall {
+        code,
+        version: "1.106.0".into(),
+        commit: "def".into(),
+        license_accepted: true,
+    });
+    cfg.save(home).unwrap();
+}
+
+/// A deflated VSIX (as `vsce` packs one) of `publisher.name` at `version`, and its SHA-256.
+fn theme_vsix(dir: &Path, version: &str) -> (Vec<u8>, String) {
+    std::fs::create_dir_all(dir).unwrap();
+    let out = dir.join(format!("theme-{version}.vsix"));
+    let pkg = json!({"publisher": "DarkPyonix", "name": "vscode-darkpyonix-theme", "version": version});
+    let status = std::process::Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(
+            "import sys, zipfile\n\
+             with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:\n\
+             \x20   z.writestr('extension.vsixmanifest', '<PackageManifest/>')\n\
+             \x20   z.writestr('extension/package.json', sys.argv[2])\n",
+        )
+        .arg(&out)
+        .arg(pkg.to_string())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let bytes = std::fs::read(&out).unwrap();
+    use sha2::Digest;
+    let sha = hex::encode(sha2::Sha256::digest(&bytes));
+    (bytes, sha)
+}
+
+async fn put_vsix(e: &Editor, sha: &str, bytes: Vec<u8>) -> Resp {
+    let path = format!("/api/editor/vsix/{sha}");
+    let api = e.s.admin();
+    let rb = api
+        .req("PUT", &path)
+        .header("content-type", "application/octet-stream")
+        .body(bytes);
+    api.send("PUT", &path, rb).await
+}
+
+fn cli_calls(e: &Editor, runtime: &str) -> Vec<Vec<String>> {
+    std::fs::read_to_string(editor::data_dir(&e.home, runtime).join("cli.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// Launches `vsc` and waits until its `code serve-web` has fetched the server of commit `def`.
+async fn launch_vsc(e: &Editor) -> PathBuf {
+    let r = e.s.admin().post("/api/editor/vsc/launch", json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let cli = editor::vsc_server_cli(&e.home, "def");
+    for _ in 0..200 {
+        if cli.is_file() {
+            return cli;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("vsc never fetched its server into {}", cli.display());
+}
+
+#[tokio::test]
+async fn test_fr_m10_vsc_runs_the_fetched_server_cli_not_serve_web() {
+    let e = Editor::start(Mode::Dedicated, false, add_vsc).await;
+    // `code serve-web` has no extension CLI (the fake refuses the flags as the real one lacks them).
+    let refused = std::process::Command::new(e.home.join("bin/code"))
+        .args(["serve-web", "--install-extension", "redhat.vscode-yaml"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    let cli = launch_vsc(&e).await;
+    let vsc = editor::data_dir(&e.home, "vsc");
+    // The user's `code` is pinned to the manager's CLI data dir and the installed commit.
+    let starts: Vec<Vec<String>> = std::fs::read_to_string(vsc.join("starts.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let start = &starts[0];
+    assert_eq!(start[0], "serve-web", "{start:?}");
+    assert!(
+        start.windows(2).any(|w| w[0] == "--cli-data-dir" && Path::new(&w[1]) == editor::vsc_cli_dir(&e.home)),
+        "{start:?}"
+    );
+    assert!(start.windows(2).any(|w| w == ["--commit-id", "def"]), "{start:?}");
+    // Installs, lists and removals run the fetched server, never `serve-web`.
+    let r = e.s.admin().post("/api/editor/vsc/extensions", json!({"id": "redhat.vscode-yaml"})).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = e.s.admin().call("DELETE", "/api/editor/vsc/extensions/redhat.vscode-yaml", None).await;
+    assert_eq!(r.status, 204, "{}", r.text);
+    let calls = cli_calls(&e, "vsc");
+    assert!(calls.len() >= 2, "{calls:?}");
+    for argv in &calls {
+        assert!(!argv.iter().any(|a| a == "serve-web"), "{argv:?}");
+    }
+    let listed = std::process::Command::new(&cli)
+        .args(["--list-extensions", "--show-versions", "--server-data-dir"])
+        .arg(&vsc)
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&listed.stdout).contains("redhat.vscode-yaml"));
+}
+
+#[tokio::test]
+async fn test_fr_m10_vsc_without_its_fetched_server_is_409() {
+    let e = Editor::start(Mode::Dedicated, false, add_vsc).await;
+    // `vsc` is not running and has never fetched its server.
+    e.s.admin()
+        .post("/api/editor/vsc/extensions", json!({"id": "redhat.vscode-yaml"}))
+        .await
+        .error(409, "editor_server_missing");
+    e.s.admin()
+        .call("PUT", "/api/editor/vsc/presets", Some(json!({"theme": "DarkPyonix Dark"})))
+        .await
+        .error(409, "editor_server_missing");
+    e.s.admin()
+        .call("DELETE", "/api/editor/vsc/extensions/redhat.vscode-yaml", None)
+        .await
+        .error(409, "editor_server_missing");
+    assert!(cli_calls(&e, "vsc").is_empty());
+    assert!(editor::load_presets(&e.home, "vsc").is_none(), "nothing is recorded");
+    // Once `vsc` runs, the same request goes through.
+    launch_vsc(&e).await;
+    let r = e.s.admin().post("/api/editor/vsc/extensions", json!({"id": "redhat.vscode-yaml"})).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+}
+
+#[tokio::test]
+async fn test_fr_m10_vsc_installs_the_extension_set() {
+    let e = Editor::start(Mode::Dedicated, false, add_vsc).await;
+    let cli = launch_vsc(&e).await;
+    let vsc = editor::data_dir(&e.home, "vsc");
+    // A gallery id goes to the runtime's CLI with its data dir.
+    let r = e.s.admin().post("/api/editor/vsc/extensions", json!({"id": "redhat.vscode-yaml"})).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let argv = &cli_calls(&e, "vsc")[0];
+    assert!(argv.windows(2).any(|w| w == ["--install-extension", "redhat.vscode-yaml"]), "{argv:?}");
+    assert!(
+        argv.windows(2).any(|w| w[0] == "--server-data-dir" && Path::new(&w[1]) == vsc),
+        "{argv:?}"
+    );
+    // The theme comes as a VSIX from the main server.
+    let (bytes, sha) = theme_vsix(&e.s.scratch.join("vsix"), "1.0.0");
+    assert_eq!(put_vsix(&e, &sha, bytes).await.status, 201);
+    let body = json!({
+        "extensions": [{"id": "DarkPyonix.vscode-darkpyonix-theme", "vsix": sha}],
+        "theme": "DarkPyonix Dark",
+    });
+    let r = e.s.admin().call("PUT", "/api/editor/vsc/presets", Some(body.clone())).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let listed = std::process::Command::new(&cli)
+        .args(["--list-extensions", "--show-versions", "--server-data-dir"])
+        .arg(&vsc)
+        .output()
+        .unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout).to_string();
+    assert!(listed.contains("DarkPyonix.vscode-darkpyonix-theme@1.0.0"), "{listed}");
+    let stored = editor::vsix_path(&e.home, &sha);
+    let vsix_installs = || {
+        cli_calls(&e, "vsc")
+            .into_iter()
+            .filter(|a| {
+                a.windows(2).any(|w| w[0] == "--install-extension" && Path::new(&w[1]) == stored)
+                    && a.iter().any(|x| x == "--force")
+            })
+            .count()
+    };
+    assert_eq!(vsix_installs(), 1);
+    // The installed version equals the VSIX's: not installed again.
+    let r = e.s.admin().call("PUT", "/api/editor/vsc/presets", Some(body.clone())).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(vsix_installs(), 1);
+    // The record keeps the VSIX.
+    let r = e.s.admin().get("/api/editor").await;
+    let vsc_entry = r.body["runtimes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["runtime"] == "vsc")
+        .unwrap()
+        .clone();
+    assert_eq!(vsc_entry["presets"]["extensions"], body["extensions"]);
+    // Signature checks are OSE's alone.
+    assert!(!vsc.join("data/User/settings.json").exists());
+    assert!(!vsc.join("data/Machine/settings.json").exists());
+    // A VSIX the last presets no longer name is removed.
+    let r = e.s.admin().call("PUT", "/api/editor/vsc/presets", Some(json!({"theme": "DarkPyonix Dark"}))).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(!stored.exists());
+}
+
+#[tokio::test]
+async fn test_fr_m10_vsix_upload_checks_the_hash_and_is_stored_once() {
+    let e = Editor::start(Mode::Dedicated, false, |_| {}).await;
+    let (bytes, sha) = theme_vsix(&e.s.scratch.join("vsix"), "1.0.0");
+    let wrong = "0".repeat(64);
+    put_vsix(&e, &wrong, bytes.clone()).await.error(400, "vsix_hash_mismatch");
+    assert!(!editor::vsix_path(&e.home, &wrong).exists());
+    put_vsix(&e, "ABC", bytes.clone()).await.error(400, "bad_request");
+    assert_eq!(put_vsix(&e, &sha, bytes.clone()).await.status, 201);
+    let stored = editor::vsix_path(&e.home, &sha);
+    assert_eq!(std::fs::read(&stored).unwrap(), bytes);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&stored).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(put_vsix(&e, &sha, bytes.clone()).await.status, 204);
+    let leftovers: Vec<_> = std::fs::read_dir(stored.parent().unwrap())
+        .unwrap()
+        .map(|d| d.unwrap().file_name())
+        .collect();
+    assert_eq!(leftovers.len(), 1, "no temp file stays: {leftovers:?}");
+    // Master token only.
+    let (kid, _) = e.s.kernel("a.py");
+    let share = e
+        .s
+        .admin()
+        .post(&format!("/api/kernels/{kid}/shares"), json!({"capabilities": ["read"]}))
+        .await;
+    let token = share.body["token"].as_str().unwrap().to_string();
+    let api = Api::new(&e.s.url, Some(&token));
+    let path = format!("/api/editor/vsix/{sha}");
+    let rb = api.req("PUT", &path).body(bytes);
+    api.send("PUT", &path, rb).await.error(403, "forbidden");
+}
+
+#[tokio::test]
+async fn test_fr_m10_an_extension_naming_a_missing_vsix_is_422() {
+    let e = Editor::start(Mode::Dedicated, false, add_vsc).await;
+    let sha = "a".repeat(64);
+    for rt in ["ose", "vsc"] {
+        let err = e
+            .s
+            .admin()
+            .post(
+                &format!("/api/editor/{rt}/extensions"),
+                json!({"id": "DarkPyonix.vscode-darkpyonix-theme", "vsix": sha}),
+            )
+            .await
+            .error(422, "vsix_missing");
+        assert_eq!(err["data"]["vsix"], sha.as_str());
+        e.s.admin()
+            .call(
+                "PUT",
+                &format!("/api/editor/{rt}/presets"),
+                Some(json!({"extensions": [{"id": "DarkPyonix.vscode-darkpyonix-theme", "vsix": sha}]})),
+            )
+            .await
+            .error(422, "vsix_missing");
+    }
+    assert!(cli_calls(&e, "ose").is_empty() && cli_calls(&e, "vsc").is_empty());
+    e.s.admin()
+        .post("/api/editor/ose/extensions", json!({"id": "a.b", "vsix": "XYZ"}))
+        .await
+        .error(400, "bad_request");
+}
+
+#[tokio::test]
+async fn test_fr_m10_a_vsix_over_the_limit_is_413() {
+    let e = Editor::start(Mode::Dedicated, false, |_| {}).await;
+    let sha = "b".repeat(64);
+    let path = format!("/api/editor/vsix/{sha}");
+    // Declared over the limit: answered before the body is read.
+    let addr = e.s.url.trim_start_matches("http://").to_string();
+    let mut tcp = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let req = format!(
+        "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\n\
+         Content-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+        e.s.token,
+        editor::VSIX_MAX + 1
+    );
+    tcp.write_all(req.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        tokio::time::timeout(Duration::from_secs(5), tcp.read_exact(&mut b))
+            .await
+            .unwrap()
+            .unwrap();
+        head.push(b[0]);
+    }
+    let head = String::from_utf8_lossy(&head).to_string();
+    assert!(head.starts_with("HTTP/1.1 413"), "{head}");
+    let len: usize = head
+        .lines()
+        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+        .expect("content-length");
+    let mut body = vec![0u8; len];
+    tcp.read_exact(&mut body).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "payload_too_large", "{body}");
+    contract().check("PUT", &path, 413);
+    // Streamed without a length: cut at the limit.
+    let chunk = vec![0u8; 1024 * 1024];
+    let chunks = (0..65).map(move |_| Ok::<_, std::io::Error>(chunk.clone()));
+    let api = e.s.admin();
+    let rb = api
+        .req("PUT", &path)
+        .body(reqwest::Body::wrap_stream(futures::stream::iter(chunks)));
+    match rb.send().await {
+        Ok(r) => assert_eq!(r.status(), 413),
+        // The manager may close the connection before the client has sent everything.
+        Err(err) => assert!(!err.is_timeout(), "{err}"),
+    }
+    assert!(!editor::vsix_path(&e.home, &sha).exists());
+}
+
 /// FR-M9 (#176): the editor server and its CLI calls do not inherit the manager's own secrets;
 /// every other variable still passes.
 #[tokio::test]
