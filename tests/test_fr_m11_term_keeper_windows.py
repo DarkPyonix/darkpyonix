@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -34,6 +35,22 @@ def term_home(dp_home, monkeypatch):
                 os.kill(pid, signal.SIGTERM)
             except (OSError, TypeError):
                 pass
+
+
+def _read_match(client, pattern, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    seen = b""
+    while time.monotonic() < deadline:
+        frame = client.next(timeout=max(0.05, deadline - time.monotonic()))
+        if frame is None:
+            continue
+        kind, body = frame
+        if kind in (_term.OUTPUT, _term.SNAPSHOT):
+            seen += body["data"]
+            m = pattern.search(seen)
+            if m:
+                return m
+    raise AssertionError("never matched %r in %r" % (pattern.pattern, seen))
 
 
 def _read_until(client, needle, timeout=15.0):
@@ -99,11 +116,14 @@ def test_fr_m11_windows_kill_ends_the_job(term_home, scratch):
 
 def test_fr_m11_windows_code_cli_pipe_relays_to_the_current_editor_server(term_home, scratch):
     from darkpyonix import _home, _winpipe
-    info = _term.new([CMD], cwd=scratch)
+    # Wide enough that the pipe name is never wrapped by the console.
+    info = _term.new([CMD], cwd=scratch, cols=200)
     c = _term.Client(info["control"])
     c.input(b"echo hook=%VSCODE_IPC_HOOK_CLI%\r\n")
-    seen = _read_until(c, b"pipe\\darkpyonix-")
-    hook = "\\\\.\\pipe\\" + seen.split(b"hook=\\\\.\\pipe\\")[-1].split(b"\r")[0].strip().decode()
+    # ConPTY may put cursor sequences right after the name on the same line: the name ends at
+    # the first byte a pipe name of ours cannot hold.
+    found = _read_match(c, re.compile(rb"hook=(\\\\\.\\pipe\\darkpyonix-[0-9A-Za-z_-]+)[^0-9A-Za-z_-]"))
+    hook = found.group(1).decode()
     # A stand-in editor server that answers each connection with its name.
     target = _winpipe.pipe_name(_home.user_tag(), "frm11-editor")
 
