@@ -1,7 +1,7 @@
 // FR-H19: size, quota and abuse limits, reports, operator takedown.
 import { describe, expect, it } from "vitest";
 import { LIMITS } from "../src/notebooks";
-import { call, hubEnv, makeDeps, signIn } from "./helpers";
+import { call, freshWindow, hubEnv, makeDeps, signIn } from "./helpers";
 
 const SECRET = "operator-secret";
 const operator = { OPERATOR_SECRET: SECRET };
@@ -12,12 +12,6 @@ async function setup(visibility = "private") {
   expect(created.status).toBe(201);
   const notebook = await created.json() as any;
   return { deps, cookie, notebook, id: notebook.notebook_id as string, path: `/notebooks/${notebook.notebook_id}` };
-}
-/** The local rate limiter counts in fixed 60 s windows aligned to the wall clock. A burst that
- * crossed a boundary would start a new count, so each burst starts with `needMs` of its window left. */
-async function freshWindow(needMs = 15_000, periodMs = 60_000) {
-  const left = periodMs - (Date.now() % periodMs);
-  if (left < needMs) await new Promise(r => setTimeout(r, left + 50));
 }
 type S = Awaited<ReturnType<typeof setup>>;
 const bytes = (n: number) => new Blob([new Uint8Array(n).fill(97)]);
