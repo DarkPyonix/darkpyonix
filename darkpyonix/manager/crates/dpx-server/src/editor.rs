@@ -39,6 +39,8 @@ pub const USED_TICKET_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest wait for one `--install-extension` run.
 const EXTENSION_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a `vsc` extension call waits for `code serve-web` to fetch its server (FR-M10).
+const SERVER_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// A child that ran this long is healthy again: the next crash restarts after `BACKOFF_FIRST`.
@@ -136,6 +138,18 @@ pub struct Installed {
     pub unsigned_extensions: bool,
     pub commit: String,
     pub version: String,
+    /// The program of the runtime's extension CLI (FR-M10).
+    pub cli: ServerCli,
+}
+
+/// Which program installs, lists and removes a runtime's extensions (SPEC FR-M10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerCli {
+    /// The runtime's own program with its `pre_args` (OSE, a Manual Script server).
+    Program,
+    /// The web server `code serve-web` fetched for the installed commit into the manager's
+    /// `--cli-data-dir`: `code serve-web` itself has no extension CLI.
+    VscServer,
 }
 
 impl EditorConfig {
@@ -172,6 +186,7 @@ impl EditorConfig {
                 unsigned_extensions: true,
                 commit: o.commit.clone(),
                 version: o.version.clone(),
+                cli: ServerCli::Program,
             }),
             "vsc" => self.vsc.as_ref().map(|v| Installed {
                 program: v.code.clone(),
@@ -180,6 +195,7 @@ impl EditorConfig {
                 unsigned_extensions: false,
                 commit: v.commit.clone(),
                 version: v.version.clone(),
+                cli: ServerCli::VscServer,
             }),
             "script" => self.script.as_ref().map(|s| Installed {
                 program: s.program.clone(),
@@ -188,6 +204,7 @@ impl EditorConfig {
                 unsigned_extensions: false,
                 commit: s.commit.clone(),
                 version: s.version.clone(),
+                cli: ServerCli::Program,
             }),
             _ => None,
         }
@@ -212,6 +229,38 @@ pub fn editor_dir(home: &Path) -> PathBuf {
 /// `--server-data-dir`: settings and extensions of one runtime.
 pub fn data_dir(home: &Path, runtime: &str) -> PathBuf {
     editor_dir(home).join("data").join(runtime)
+}
+
+/// `--cli-data-dir` of `code serve-web`: where the user's VS Code CLI keeps the servers it fetches.
+pub fn vsc_cli_dir(home: &Path) -> PathBuf {
+    editor_dir(home).join("vsc-cli")
+}
+
+/// The extension CLI of the server `code serve-web` fetched for `commit` (VS Code CLI
+/// `serve_web.rs`: `<cli-data-dir>/serve-web/<commit>/bin/<server entry point>`).
+pub fn vsc_server_cli(home: &Path, commit: &str) -> PathBuf {
+    let name = if cfg!(windows) { "code-server.cmd" } else { "code-server" };
+    vsc_cli_dir(home)
+        .join("serve-web")
+        .join(commit)
+        .join("bin")
+        .join(name)
+}
+
+/// The arguments after `pre_args` that pin `code serve-web` to the manager's CLI data dir and the
+/// installed commit (FR-M10); none for the other runtimes.
+fn serve_args(inst: &Installed, home: &Path) -> Vec<String> {
+    if inst.cli != ServerCli::VscServer {
+        return Vec::new();
+    }
+    let mut a = vec![
+        "--cli-data-dir".to_string(),
+        vsc_cli_dir(home).to_string_lossy().into_owned(),
+    ];
+    if !inst.commit.is_empty() {
+        a.extend(["--commit-id".to_string(), inst.commit.clone()]);
+    }
+    a
 }
 
 /// The path the runtime is served under (and its `--server-base-path`).
@@ -259,6 +308,7 @@ fn user_id() -> u32 {
 /// The flags every start passes (FR-M9).
 pub fn server_args(inst: &Installed, home: &Path, runtime: &str, socket: &Path) -> Vec<String> {
     let mut a = inst.pre_args.clone();
+    a.extend(serve_args(inst, home));
     a.extend([
         "--without-connection-token".to_string(),
         "--socket-path".into(),
@@ -291,6 +341,7 @@ pub fn token_path(home: &Path, runtime: &str) -> PathBuf {
 /// The flags of a loopback start: the token is read from `token_file`, never passed (FR-M9).
 pub fn loopback_args(inst: &Installed, home: &Path, runtime: &str, port: u16, token_file: &Path) -> Vec<String> {
     let mut a = inst.pre_args.clone();
+    a.extend(serve_args(inst, home));
     a.extend([
         "--host".to_string(),
         "127.0.0.1".into(),
@@ -764,10 +815,31 @@ async fn run_once(
                     ready = true;
                     *endpoint.lock().unwrap_or_else(|p| p.into_inner()) = Some(target.clone());
                     status.send_replace((RunState::Running, None));
+                    if inst.cli == ServerCli::VscServer {
+                        // `code serve-web` fetches its server on the first request (FR-M10).
+                        tokio::spawn(tokio::time::timeout(
+                            SERVER_FETCH_TIMEOUT,
+                            request_server(target.clone(), runtime.to_string()),
+                        ));
+                    }
                 }
             }
         }
     }
+}
+
+/// One request to the runtime's base path, its answer dropped: makes `code serve-web` fetch the
+/// server of its commit (FR-M10).
+async fn request_server(target: Endpoint, runtime: String) {
+    let Ok(req) = axum::http::Request::builder()
+        .method("GET")
+        .uri(base_path(&runtime))
+        .header(header::HOST, "localhost")
+        .body(axum::body::Body::empty())
+    else {
+        return;
+    };
+    let _ = forward(target, req).await;
 }
 
 async fn answers(target: &Endpoint) -> bool {
@@ -1125,6 +1197,8 @@ pub struct ExtensionRequest {
     pub id: String,
     #[serde(default)]
     pub version: Option<String>,
+    #[serde(default)]
+    pub vsix: Option<String>,
 }
 
 /// `publisher.name`, the form `--install-extension` takes besides paths and URLs, which are not
@@ -1136,6 +1210,11 @@ pub fn is_extension_id(id: &str) -> bool {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     };
     matches!(id.split_once('.'), Some((p, n)) if ok(p) && ok(n))
+}
+
+/// A SHA-256 as the VSIX store names it: 64 lowercase hex characters.
+pub fn is_vsix_hash(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn is_extension_version(v: &str) -> bool {
@@ -1165,12 +1244,8 @@ pub async fn install_extension(
         {
             return Err(ApiError::bad_request("invalid version"));
         }
-        if rt == "vsc" {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "conflict",
-                "VS Code installs its own extensions from the Microsoft marketplace",
-            ));
+        if req.vsix.as_deref().is_some_and(|h| !is_vsix_hash(h)) {
+            return Err(ApiError::bad_request("vsix must be 64 lowercase hex characters"));
         }
         let cfg = st.editors.config().map_err(config_error)?;
         let Some(inst) = cfg.installed(rt) else {
@@ -1184,8 +1259,12 @@ pub async fn install_extension(
         let ext = ExtensionRef {
             id: req.id,
             version: req.version,
+            vsix: req.vsix,
         };
-        run_server_cli(&inst, &data, &["--install-extension", &ext.spec()])
+        let args = install_args(&st.editors.home, &ext)?;
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        ensure_server_cli(&st.editors, rt, &inst).await?;
+        run_server_cli(&st.editors.home, &inst, &data, &args)
             .await
             .map_err(|out| extension_failed(&ext.id, "installed", out))?;
         Ok((StatusCode::OK, Json(json!({"installed": true}))).into_response())
@@ -1207,13 +1286,6 @@ pub async fn delete_extension(
         if !is_extension_id(&id) {
             return Err(ApiError::bad_request("id must be publisher.name"));
         }
-        if rt == "vsc" {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "conflict",
-                "VS Code manages its own extensions",
-            ));
-        }
         if id.eq_ignore_ascii_case(PRESETS_ID) {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
@@ -1230,11 +1302,12 @@ pub async fn delete_extension(
             ));
         };
         let data = data_dir(&st.editors.home, rt);
-        let listed = run_server_cli(&inst, &data, &["--list-extensions", "--show-versions"])
+        ensure_server_cli(&st.editors, rt, &inst).await?;
+        let listed = run_server_cli(&st.editors.home, &inst, &data, &["--list-extensions", "--show-versions"])
             .await
             .map_err(|out| extension_failed(&id, "removed", out))?;
         if parse_extension_list(&listed).contains_key(&id.to_ascii_lowercase()) {
-            run_server_cli(&inst, &data, &["--uninstall-extension", &id])
+            run_server_cli(&st.editors.home, &inst, &data, &["--uninstall-extension", &id])
                 .await
                 .map_err(|out| extension_failed(&id, "removed", out))?;
         }
@@ -1284,15 +1357,64 @@ pub fn disable_signature_checks(data: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn server_missing(why: String) -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, "editor_server_missing", why)
+}
+
+/// For `vsc`: makes sure the server `code serve-web` fetched for the installed commit is there,
+/// asking the running `serve-web` for it and waiting up to `SERVER_FETCH_TIMEOUT` (FR-M10).
+async fn ensure_server_cli(editors: &Editors, runtime: &str, inst: &Installed) -> Result<(), ApiError> {
+    if inst.cli != ServerCli::VscServer {
+        return Ok(());
+    }
+    if inst.commit.is_empty() {
+        return Err(server_missing(format!(
+            "the {runtime} install names no commit; run `darkpyonix editor install --runtime {runtime}` again"
+        )));
+    }
+    let cli = vsc_server_cli(&editors.home, &inst.commit);
+    let deadline = Instant::now() + SERVER_FETCH_TIMEOUT;
+    loop {
+        if cli.is_file() {
+            return Ok(());
+        }
+        let starting = editors.status(runtime).0 == RunState::Starting;
+        let target = editors.endpoint(runtime);
+        if target.is_none() && !starting {
+            return Err(server_missing(format!(
+                "{runtime} has not fetched its server {} yet and is not running; launch it, then send again",
+                inst.commit
+            )));
+        }
+        if Instant::now() >= deadline {
+            return Err(server_missing(format!(
+                "{runtime} did not fetch its server {} within {}s",
+                inst.commit,
+                SERVER_FETCH_TIMEOUT.as_secs()
+            )));
+        }
+        if let Some(target) = target {
+            // `serve-web` may hold the answer until its download ends: never past the deadline.
+            let left = deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(left, request_server(target, runtime.to_string())).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Runs the runtime's server CLI against its data dir; `Err` carries the output.
-async fn run_server_cli(inst: &Installed, data: &Path, args: &[&str]) -> Result<String, String> {
+async fn run_server_cli(home: &Path, inst: &Installed, data: &Path, args: &[&str]) -> Result<String, String> {
     crate::util::ensure_private_dir(data).map_err(|e| e.to_string())?;
     if inst.unsigned_extensions {
         disable_signature_checks(data).map_err(|e| e.to_string())?;
     }
-    let mut cmd = tokio::process::Command::new(&inst.program);
+    let (program, pre_args) = match inst.cli {
+        ServerCli::Program => (inst.program.clone(), inst.pre_args.clone()),
+        ServerCli::VscServer => (vsc_server_cli(home, &inst.commit), Vec::new()),
+    };
+    let mut cmd = tokio::process::Command::new(&program);
     without_manager_secrets(&mut cmd);
-    cmd.args(&inst.pre_args)
+    cmd.args(&pre_args)
         .args(args)
         .args(["--server-data-dir", &data.to_string_lossy()])
         .stdin(std::process::Stdio::null())
@@ -1302,7 +1424,7 @@ async fn run_server_cli(inst: &Installed, data: &Path, args: &[&str]) -> Result<
     }
     let out = match tokio::time::timeout(EXTENSION_TIMEOUT, cmd.output()).await {
         Err(_) => return Err(format!("no result within {}s", EXTENSION_TIMEOUT.as_secs())),
-        Ok(Err(e)) => return Err(format!("cannot run {}: {e}", inst.program.display())),
+        Ok(Err(e)) => return Err(format!("cannot run {}: {e}", program.display())),
         Ok(Ok(o)) => o,
     };
     let text = format!(
@@ -1324,6 +1446,9 @@ pub struct ExtensionRef {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// SHA-256 of a VSIX in the store, installed instead of asking a gallery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsix: Option<String>,
 }
 
 impl ExtensionRef {
@@ -1494,7 +1619,7 @@ async fn apply_presets_extension(
             if last.is_none() {
                 return Ok(false);
             }
-            run_server_cli(inst, &data, &["--uninstall-extension", PRESETS_ID])
+            run_server_cli(home, inst, &data, &["--uninstall-extension", PRESETS_ID])
                 .await
                 .map_err(|out| extension_failed(PRESETS_ID, "removed", out))?;
             std::fs::remove_file(&path).map_err(|e| ApiError::internal(e.to_string()))?;
@@ -1510,7 +1635,7 @@ async fn apply_presets_extension(
             }
             std::fs::write(&path, &vsix).map_err(|e| ApiError::internal(e.to_string()))?;
             let spec = path.to_string_lossy().into_owned();
-            if let Err(out) = run_server_cli(inst, &data, &["--install-extension", &spec, "--force"]).await {
+            if let Err(out) = run_server_cli(home, inst, &data, &["--install-extension", &spec, "--force"]).await {
                 // Not installed: the next PUT tries again.
                 let _ = std::fs::remove_file(&path);
                 return Err(extension_failed(PRESETS_ID, "installed", out));
@@ -1558,6 +1683,7 @@ pub async fn put_presets(
                 || e.version
                     .as_deref()
                     .is_some_and(|v| !is_extension_version(v))
+                || e.vsix.as_deref().is_some_and(|h| !is_vsix_hash(h))
             {
                 return Err(ApiError::bad_request(format!(
                     "invalid extension {:?}",
@@ -1568,13 +1694,6 @@ pub async fn put_presets(
         if req.theme.as_deref().is_some_and(str::is_empty) {
             return Err(ApiError::bad_request("theme must not be empty"));
         }
-        if rt == "vsc" && !req.extensions.is_empty() {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "conflict",
-                "VS Code installs its own extensions from the Microsoft marketplace",
-            ));
-        }
         let cfg = st.editors.config().map_err(config_error)?;
         let Some(inst) = cfg.installed(rt) else {
             return Err(ApiError::new(
@@ -1584,6 +1703,12 @@ pub async fn put_presets(
             ));
         };
         let home = st.editors.home.clone();
+        for e in &req.extensions {
+            if let Some(h) = &e.vsix {
+                stored_vsix(&home, h)?;
+            }
+        }
+        ensure_server_cli(&st.editors, rt, &inst).await?;
         let data = data_dir(&home, rt);
         let presets = Presets {
             extensions: req.extensions,
@@ -1604,24 +1729,32 @@ pub async fn put_presets(
         save(&presets)?;
         let changed = apply_presets_extension(&home, rt, &inst, &presets).await?;
         if !presets.extensions.is_empty() {
-            let listed = run_server_cli(&inst, &data, &["--list-extensions", "--show-versions"])
+            let listed = run_server_cli(&home, &inst, &data, &["--list-extensions", "--show-versions"])
                 .await
                 .map(|out| parse_extension_list(&out))
                 .unwrap_or_default();
             for e in &presets.extensions {
                 let have = listed.get(&e.id.to_ascii_lowercase());
-                let missing = match (&e.version, have) {
+                // A VSIX names its own version in its `package.json`.
+                let want = match &e.vsix {
+                    Some(h) => vsix_version(&stored_vsix(&home, h)?),
+                    None => e.version.clone(),
+                };
+                let missing = match (want, have) {
                     (_, None) => true,
-                    (Some(want), Some(v)) => want != v,
-                    (None, Some(_)) => false,
+                    (Some(want), Some(v)) => &want != v,
+                    (None, Some(_)) => e.vsix.is_some(),
                 };
                 if missing {
-                    run_server_cli(&inst, &data, &["--install-extension", &e.spec()])
+                    let args = install_args(&home, e)?;
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    run_server_cli(&home, &inst, &data, &args)
                         .await
                         .map_err(|out| extension_failed(&e.id, "installed", out))?;
                 }
             }
         }
+        remove_unnamed_vsix(&home);
         if changed {
             st.editors.restart(rt).await;
         }
@@ -1633,6 +1766,179 @@ pub async fn put_presets(
     }
     .await;
     finish(r, OP_PUT_PRESETS)
+}
+
+// ------------------------------------------------------------------ VSIX store (FR-M10)
+
+/// The largest VSIX `PUT /api/editor/vsix/{sha256}` takes.
+pub const VSIX_MAX: usize = 64 * 1024 * 1024;
+
+/// `<home>/editor/vsix/<sha256>.vsix`.
+pub fn vsix_path(home: &Path, sha256: &str) -> PathBuf {
+    editor_dir(home).join("vsix").join(format!("{sha256}.vsix"))
+}
+
+/// The stored VSIX of `sha256`, or `422 vsix_missing`.
+fn stored_vsix(home: &Path, sha256: &str) -> Result<PathBuf, ApiError> {
+    let path = vsix_path(home, sha256);
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "vsix_missing",
+            format!("no VSIX {sha256} is stored: PUT /api/editor/vsix/{sha256} first"),
+        )
+        .with_data(json!({"vsix": sha256})))
+    }
+}
+
+/// The CLI arguments that install `ext`: the stored VSIX with `--force`, or the gallery id.
+fn install_args(home: &Path, ext: &ExtensionRef) -> Result<Vec<String>, ApiError> {
+    Ok(match &ext.vsix {
+        Some(h) => vec![
+            "--install-extension".into(),
+            stored_vsix(home, h)?.to_string_lossy().into_owned(),
+            "--force".into(),
+        ],
+        None => vec!["--install-extension".into(), ext.spec()],
+    })
+}
+
+/// The `version` of `extension/package.json` in a VSIX, if it can be read.
+pub fn vsix_version(path: &Path) -> Option<String> {
+    let zip = std::fs::read(path).ok()?;
+    let manifest = zip_entry(&zip, "extension/package.json")?;
+    let v: Value = serde_json::from_slice(&manifest).ok()?;
+    v["version"].as_str().map(String::from)
+}
+
+/// One entry of a zip, stored or deflated, found through the central directory.
+fn zip_entry(zip: &[u8], name: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let u16_at = |i: usize| -> Option<usize> { Some(u16::from_le_bytes(zip.get(i..i + 2)?.try_into().ok()?) as usize) };
+    let u32_at = |i: usize| -> Option<usize> { Some(u32::from_le_bytes(zip.get(i..i + 4)?.try_into().ok()?) as usize) };
+    // The end record is the last 22 bytes plus a comment of at most 64 KiB.
+    let floor = zip.len().saturating_sub(22 + 0xffff);
+    let eocd = (floor..=zip.len().checked_sub(22)?)
+        .rev()
+        .find(|&i| zip[i..i + 4] == *b"PK\x05\x06")?;
+    let count = u16_at(eocd + 10)?;
+    let mut at = u32_at(eocd + 16)?;
+    for _ in 0..count {
+        if zip.get(at..at + 4)? != b"PK\x01\x02" {
+            return None;
+        }
+        let method = u16_at(at + 10)?;
+        let size = u32_at(at + 20)?;
+        let (n, extra, comment) = (u16_at(at + 28)?, u16_at(at + 30)?, u16_at(at + 32)?);
+        let local = u32_at(at + 42)?;
+        let entry = zip.get(at + 46..at + 46 + n)?;
+        at += 46 + n + extra + comment;
+        if entry != name.as_bytes() {
+            continue;
+        }
+        if zip.get(local..local + 4)? != b"PK\x03\x04" {
+            return None;
+        }
+        let start = local + 30 + u16_at(local + 26)? + u16_at(local + 28)?;
+        let data = zip.get(start..start.checked_add(size)?)?;
+        return match method {
+            0 => Some(data.to_vec()),
+            8 => {
+                let mut out = Vec::new();
+                flate2::read::DeflateDecoder::new(data)
+                    .take(VSIX_MAX as u64)
+                    .read_to_end(&mut out)
+                    .ok()?;
+                Some(out)
+            }
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Removes every stored VSIX that no runtime's last presets name.
+fn remove_unnamed_vsix(home: &Path) {
+    let named: std::collections::HashSet<String> = RUNTIMES
+        .iter()
+        .filter_map(|rt| load_presets(home, rt))
+        .flat_map(|p| p.extensions.into_iter().filter_map(|e| e.vsix))
+        .collect();
+    let Ok(dir) = std::fs::read_dir(editor_dir(home).join("vsix")) else {
+        return;
+    };
+    for entry in dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(h) = name.strip_suffix(".vsix") {
+            if is_vsix_hash(h) && !named.contains(h) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+const OP_PUT_VSIX: &[u16] = &[201, 204, 400, 401, 403, 413, 500];
+
+fn vsix_too_large() -> ApiError {
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+        format!("a VSIX is at most {} MiB", VSIX_MAX / (1024 * 1024)),
+    )
+}
+
+/// `PUT /api/editor/vsix/{sha256}`: stores a VSIX once, checked against its hash (FR-M10).
+pub async fn put_vsix(
+    State(st): State<Arc<AppState>>,
+    Extension(p): Extension<Principal>,
+    UrlPath(sha256): UrlPath<String>,
+    req: Request,
+) -> Response {
+    let r = async {
+        master_only(&p)?;
+        if !is_vsix_hash(&sha256) {
+            return Err(ApiError::bad_request("the path must be a SHA-256 in 64 lowercase hex characters"));
+        }
+        let declared = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        if declared.is_some_and(|n| n > VSIX_MAX as u64) {
+            return Err(vsix_too_large());
+        }
+        let body = axum::body::to_bytes(req.into_body(), VSIX_MAX).await.map_err(|e| {
+            let inner = e.into_inner();
+            let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(inner.as_ref());
+            while let Some(c) = cause {
+                if c.is::<http_body_util::LengthLimitError>() {
+                    return vsix_too_large();
+                }
+                cause = c.source();
+            }
+            ApiError::bad_request(format!("cannot read the body: {inner}"))
+        })?;
+        use sha2::Digest;
+        let got = hex::encode(sha2::Sha256::digest(&body));
+        if got != sha256 {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "vsix_hash_mismatch",
+                format!("the body's SHA-256 is {got}, not {sha256}"),
+            ));
+        }
+        let path = vsix_path(&st.editors.home, &sha256);
+        if path.is_file() {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        crate::util::write_private_atomic(&path, &body)
+            .map_err(|e| ApiError::internal(format!("cannot store {}: {e}", path.display())))?;
+        Ok(StatusCode::CREATED.into_response())
+    }
+    .await;
+    finish(r, OP_PUT_VSIX)
 }
 
 #[cfg(test)]
@@ -1685,8 +1991,9 @@ mod tests {
             pre_args: vec!["serve-web".into()],
             accept_license: false,
             unsigned_extensions: false,
-            commit: String::new(),
+            commit: "abc".into(),
             version: String::new(),
+            cli: ServerCli::VscServer,
         };
         let a = server_args(
             &inst,
@@ -1696,6 +2003,9 @@ mod tests {
         );
         assert_eq!(a[0], "serve-web");
         assert!(a.contains(&"--without-connection-token".into()));
+        // The user's `code` fetches the server of the installed commit into the manager's dir.
+        assert!(a.windows(2).any(|w| w == ["--cli-data-dir", "/h/editor/vsc-cli"]));
+        assert!(a.windows(2).any(|w| w == ["--commit-id", "abc"]));
         assert!(a
             .windows(2)
             .any(|w| w == ["--socket-path", "/h/editor/sockets/vsc.sock"]));
@@ -1756,6 +2066,20 @@ mod tests {
         assert!(!e.redeem(&t, "vsc"));
         assert!(!e.redeem(&t, "script"));
         assert!(e.redeem(&t, "ose"));
+    }
+
+    #[test]
+    fn test_fr_m10_vsix_version_is_read_from_its_package_json() {
+        let vsix = presets_vsix(r#"{"publisher":"p","name":"n","version":"2.3.4"}"#);
+        assert_eq!(
+            zip_entry(&vsix, "extension/package.json").as_deref(),
+            Some(br#"{"publisher":"p","name":"n","version":"2.3.4"}"#.as_slice())
+        );
+        assert_eq!(zip_entry(&vsix, "missing"), None);
+        assert_eq!(zip_entry(b"not a zip", "extension/package.json"), None);
+        assert!(is_vsix_hash(&"a".repeat(64)));
+        assert!(!is_vsix_hash(&"A".repeat(64)));
+        assert!(!is_vsix_hash("abc"));
     }
 
     #[test]
