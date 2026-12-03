@@ -418,6 +418,8 @@ pub fn launchd_plist(program: &Path, args: &[String], home: &Path) -> String {
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>AbandonProcessGroup</key>
+  <true/>
   <key>StandardOutPath</key>
   <string>{log}</string>
   <key>StandardErrorPath</key>
@@ -443,7 +445,7 @@ pub fn systemd_unit(program: &Path, args: &[String], home: &Path) -> String {
     let env = systemd_quote(&format!("DARKPYONIX_HOME={}", home.to_string_lossy()));
     format!(
         "[Unit]\nDescription=DarkPyonix manager (dedicated)\nAfter=network.target\n\n\
-         [Service]\nExecStart={exec}\nEnvironment={env}\nRestart=on-failure\nRestartSec=2\n\n\
+         [Service]\nExecStart={exec}\nEnvironment={env}\nRestart=on-failure\nRestartSec=2\nKillMode=process\n\n\
          [Install]\nWantedBy=default.target\n"
     )
 }
@@ -514,6 +516,15 @@ mod tests {
         }
         assert!(launchd_plist(p, &args(), Path::new("/h")).contains("<key>KeepAlive</key>\n  <true/>"));
         assert!(systemd_unit(p, &args(), Path::new("/h")).contains("Restart=on-failure"));
+    }
+
+    /// FR-M7, FR-M11: stopping the service ends the manager only; terminal keepers it started
+    /// stay alive (launchd keeps the process group, systemd kills only the main process).
+    #[test]
+    fn test_fr_m7_service_unit_leaves_terminal_keepers_running() {
+        let p = Path::new("/opt/bin/darkpyonix");
+        assert!(launchd_plist(p, &args(), Path::new("/h")).contains("<key>AbandonProcessGroup</key>\n  <true/>"));
+        assert!(systemd_unit(p, &args(), Path::new("/h")).contains("\nKillMode=process\n"));
     }
 
     #[test]

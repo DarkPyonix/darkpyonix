@@ -414,6 +414,7 @@ INTENT D6, PROTOCOL §3.7. 사용자 결정: "스트림만 넘김". 매니저는
 ### FR-M7 매니저 서비스 등록 — `Done` (INTENT D26, 리더 결정 2026-11-25, #163, CI run 45547951080: Service test macOS·Ubuntu·Windows)
 `darkpyonix service install --dedicated [--host H] [--port P]`는 전용 매니저(FR-M4)를 사용자 서비스로 등록하고 켭니다. 관리자 권한은 쓰지 않습니다. ember-node가 첫 실행에서 부르지만, 사람이 직접 불러도 같습니다.
 - 등록 방식: macOS는 `~/Library/LaunchAgents/dev.darkpyonix.manager.plist`(launchd 사용자 에이전트, `KeepAlive`), Linux는 `~/.config/systemd/user/darkpyonix-manager.service`(`systemd --user`, `Restart=on-failure`), Windows는 로그온 때 시작하는 사용자 예약 작업 `DarkPyonix Manager`. 서비스는 설치된 바이너리의 절대 경로를 실행하고, 환경으로 `DARKPYONIX_HOME`을 줍니다.
+- 키퍼(FR-M11)는 서비스가 멈춰도 살아 있어야 합니다. launchd 등록은 `AbandonProcessGroup`을 `true`로, systemd 등록은 `KillMode=process`로 두고, Windows 작업이 띄운 매니저는 키퍼를 작업의 잡 밖에서 띄웁니다(INTENT D28). 수용 기준: 등록 단위 파일에 그 값이 있고, 서비스를 멈춘 뒤 그 서비스가 띄운 키퍼가 살아 있습니다. 테스트(계획): `test_fr_m7_service_unit_leaves_terminal_keepers_running`, `test_fr_m11_keeper_survives_the_manager_and_its_service`.
 - 마스터 토큰은 `install`이 만들어 `$DARKPYONIX_HOME/manager-token`(0600, Windows는 사용자 전용 ACL)에 두고, 서비스는 그 파일에서 읽습니다. 등록 단위 파일에는 토큰을 쓰지 않습니다.
 - 서비스는 `<바이너리> manager --dedicated --host H --port P --token-file $DARKPYONIX_HOME/manager-token`을 실행합니다. `--token-file`은 첫 줄을 마스터 토큰으로 쓰고(`DARKPYONIX_MANAGER_TOKEN`보다 앞섬), 파일이 없거나 비었으면 매니저가 시작하지 않고 종료 코드 1입니다. `--host`의 기본은 `127.0.0.1`입니다. `--port`를 주지 않으면 `install`이 그때 빈 포트 하나를 골라 등록에 적으므로, 서비스가 다시 떠도 주소가 같습니다.
 - 표준 출력에 FR-M3과 같은 한 줄 `{url, token, pid}`를 한 번 씁니다. 매니저가 `/health`에 답할 때까지 기다린 뒤에 씁니다. 이미 등록돼 있으면 등록을 바꾸지 않고 같은 줄을 씁니다(멱등).
@@ -468,6 +469,26 @@ INTENT D6, PROTOCOL §3.7. 사용자 결정: "스트림만 넘김". 매니저는
 - `GET /api/editor`의 각 런타임에 `presets`(마지막으로 적용한 `{extensions, theme, settings}`)를 더합니다.
 - 테스트(계획): `test_fr_m10_editor_lists_installed_runtimes_without_the_socket`, `test_fr_m10_launch_is_idempotent_and_returns_a_fresh_ticket`, `test_fr_m10_launch_of_an_uninstalled_runtime_is_409`, `test_fr_m10_stop_ends_the_editor_until_the_next_launch`, `test_fr_m10_extensions_use_the_runtimes_data_dir`, `test_fr_m10_extension_delete_uninstalls_from_the_data_dir`, `test_fr_m10_extension_delete_refuses_the_presets_extension`, `test_fr_m10_presets_install_only_missing_extensions`, `test_fr_m10_presets_put_the_theme_in_configuration_defaults`, `test_fr_m10_presets_extension_is_installed_through_the_cli`, `test_fr_m10_ose_turns_off_extension_signature_checks`, `test_fr_m10_presets_are_listed_as_applied`
 
+### FR-M11 영구 터미널 키퍼 — `Draft` (INTENT D28, #174, Ember #1238)
+터미널 하나는 키퍼 프로세스 하나입니다. 키퍼는 `darkpyonix` 패키지의 비공개 모듈(`darkpyonix/kernel/_term_keeper.py`, 표준 라이브러리만, 파이썬 3.8+)이고, `import darkpyonix`는 이 모듈을 불러오지 않습니다.
+- **만들기.** `darkpyonix term new [--cwd D] [--size RxC] [--project P] [--tag k=v]... [--env K=V]... [-- argv...]`가 키퍼를 매니저와 상관없는 프로세스로 띄우고(POSIX `setsid`, Windows `DETACHED_PROCESS`와 `CREATE_BREAKAWAY_FROM_JOB`; 부르는 쪽의 잡이 빠져나가기를 막으면 `CREATE_BREAKAWAY_FROM_JOB` 없이 띄웁니다. 그때 키퍼는 부른 프로세스보다 오래 살지만 그 잡이 끝나면 함께 끝납니다), 키퍼가 첫 announce를 보내면 그 announce를 JSON 한 줄로 쓰고 종료 코드 0으로 끝납니다. argv가 없으면 사용자의 로그인 셸입니다. 인터프리터는 커널을 띄울 때와 같게 고릅니다.
+- **찾기.** 키퍼는 커널과 같은 발견 그룹에 `term` announce를 보내고 끝날 때 `term_bye`를 보냅니다(PROTOCOL §7.1). `darkpyonix term list [--project P] [--json]`은 query 뒤 받은 announce로 목록을 만듭니다. 터미널을 적은 파일은 없습니다.
+- **붙기.** 키퍼의 소켓(POSIX 유닉스 도메인 소켓 0600, 폴더 0700; Windows 사용자 전용 DACL의 이름 있는 파이프)에 여러 클라이언트가 동시에 붙습니다. 프레임은 PROTOCOL §7.2입니다. 붙을 때 고리 버퍼(기본 4 MiB)의 내용이 오프셋과 함께 오고, 그 뒤 출력이 이어집니다. `from_offset`을 주면 그 뒤만 받습니다(고리에서 빠진 부분은 `SNAPSHOT`으로 대신). `darkpyonix term attach ID`는 지금 터미널에서 붙습니다.
+- **끝내기.** 자식이 끝나면 키퍼는 종료 코드와 마지막 출력을 들고 살아 있으면서 `state: exited`로 알립니다. `darkpyonix term kill ID [--signal S]`는 자식의 프로세스 그룹에 신호를 보냅니다(기본 `SIGHUP`, 3초 뒤 `SIGKILL`; Windows는 ConPTY를 닫고 잡을 끝냄). `darkpyonix term rm ID`는 끝난 터미널의 키퍼를 끝냅니다(실행 중이면 `409`처럼 거절, 종료 코드 1). 끝난 키퍼는 붙은 클라이언트 없이 24시간이 지나면 스스로 끝납니다.
+- **수명.** 키퍼는 매니저, 에디터 서버, 확장에 기대지 않습니다. 매니저 서비스가 멈춰도 키퍼는 살아 있습니다(FR-M7 개정).
+- **`code` CLI.** 키퍼는 셸에 `VSCODE_IPC_HOOK_CLI=$DARKPYONIX_HOME/sockets/vscode-cli/<id>.sock`을 줍니다. 그 경로는 클라이언트가 `SET_CLI_HOOK`(PROTOCOL §7.2)으로 알린 지금 에디터 서버의 연결 소켓으로 키퍼가 바꿔 거는 심볼릭 링크입니다(Windows는 같은 이름의 파이프를 키퍼가 중계). 에디터 서버가 다시 떠도 셸 안의 `code <파일>`이 지금 서버로 갑니다.
+- 수용 기준: (1) `term new`가 announce 한 줄을 쓰고, `term list`에 같은 ID가 보입니다. (2) 두 클라이언트가 같은 출력을 같은 오프셋으로 받고, 한쪽의 입력이 셸에 갑니다. (3) 매니저를 `SIGKILL`하고, 매니저 서비스를 멈춰도 키퍼와 셸이 살아 있고 다시 붙으면 화면이 이어집니다. (4) 자식이 끝나면 `exited`와 종료 코드가 announce에 있고, `rm` 뒤 announce가 멈춥니다. (5) 에디터 서버를 다시 띄운 뒤 영구 셸의 `code 파일`이 새 서버에서 파일을 엽니다. (6) macOS, Linux, Windows CI에서 돕니다.
+- 구현(#174): POSIX 키퍼(`darkpyonix/kernel/_term_keeper.py`)와 만들기·찾기·붙기·끝내기·복원(`darkpyonix/kernel/_term.py`, `python -m darkpyonix._term new|list|kill|rm|restore`)은 됨, macOS에서 로컬 통과(Python 3.13). Rust `darkpyonix term`이 그 모듈을 부르고, 전용 매니저가 시작할 때 `term restore`를 띄웁니다(매니저 비밀은 지움; CI 확인 대기). `term attach`(Ctrl-]로 떠남, 창 크기를 따름)도 됨. Windows 키퍼(`darkpyonix/kernel/_conpty.py`: ConPTY와 잡 객체, 사용자 전용 파이프, `code` CLI 파이프 중계)와 Windows `term attach`(콘솔 VT 모드)는 Windows CI 확인 대기.
+- 테스트(`tests/test_fr_m11_term_keeper.py`, Rust CLI는 `darkpyonix/manager/crates/darkpyonix/tests/term_cli.rs` 계획): `test_fr_m11_term_new_prints_the_announce_and_list_shows_it`, `test_fr_m11_two_clients_share_output_offsets_and_input`, `test_fr_m11_from_offset_resumes_after_a_detach`, `test_fr_m11_keeper_survives_the_manager_and_its_service`, `test_fr_m11_exited_terminal_keeps_code_and_output_until_rm`, `test_fr_m11_kill_ends_the_process_group`, `test_fr_m11_rm_refuses_a_running_terminal`, `test_fr_m11_term_attach_types_into_the_terminal_and_detaches_with_ctrl_bracket`, `test_fr_m11_code_cli_follows_the_current_editor_server`, `test_fr_m11_keeper_imports_the_standard_library_only`.
+
+### FR-M12 재부팅 뒤 영구 터미널 복원 — `Draft` (INTENT D28 "herdr처럼", Ember FR-P8, #1259)
+재부팅 뒤 실행 중이던 영구 터미널이 같은 ID로 다시 뜹니다. herdr의 세션 파일과 같은 범위만 저장합니다.
+- **복원 상태.** 키퍼마다 `$DARKPYONIX_HOME/terms/<id>.restore.json`(0600, 폴더 0700) 하나를 키퍼만 원자적으로(임시 파일 뒤 이름 바꿈)씁니다. 내용: `{format: 1, term_id, kind, cwd, project, title, tags, size, agent?}`. `kind`는 `shell`(사용자의 로그인 셸), `agent`(에이전트 CLI), `command`(그 밖의 argv)입니다. `agent`는 `{kind, resume_id}`이고 클라이언트가 `SET_RESTORE`(PROTOCOL §7.2)로 알립니다. 환경 변수, argv, 화면, 스크롤백은 쓰지 않습니다.
+- **다시 띄우기.** 매니저(FR-M7 서비스로 로그인 때 시작)는 시작할 때 announce가 없는 복원 상태마다 같은 `term_id`로 키퍼를 띄웁니다. `shell`은 그 `cwd`의 로그인 셸, `agent`는 그 에이전트를 재개 ID로 다시 띄운 명령(Claude Code `--resume <id>`, Codex `resume <id>`, Gemini `--resume <id>`)이고, `command` 터미널은 복원 상태를 쓰지 않으므로 다시 뜨지 않습니다(다시 돌리면 부작용이 반복될 수 있음). 새 키퍼는 첫 출력 앞에 흐린 한 줄 `재시작 후 복원됨`을 쓰고 announce에 `restored_at`을 답니다. 자식이 스스로 끝나거나(사용자가 `exit`) `KILL`이나 `rm`으로 끝나면 복원 상태를 지웁니다. 밖에서 온 신호로 끝난 자식(기계가 꺼질 때)은 복원 상태를 남깁니다.
+- **목록에 쓰지 않음.** 목록과 발견은 FR-M11의 announce뿐입니다. 복원 상태는 매니저가 시작할 때만 읽습니다.
+- 수용 기준: 모든 키퍼와 매니저를 `SIGKILL`하고 매니저를 다시 띄우면 같은 `term_id`의 셸이 같은 `cwd`에서 `restored_at`과 함께 보이고, 에이전트 터미널은 그 재개 ID로 다시 뜨며, `command` 터미널은 다시 뜨지 않습니다. 복원 파일에 환경 변수가 없습니다. macOS와 Linux 실제 재부팅은 손으로 확인해 적습니다.
+- 테스트(`tests/test_fr_m11_term_keeper.py`, macOS 로컬 통과): `test_fr_m12_a_shell_the_user_exits_is_not_restored`, `test_fr_m12_shell_terminals_come_back_with_their_id_and_cwd`, `test_fr_m12_agent_terminal_is_relaunched_with_its_resume_id`, `test_fr_m12_command_terminals_are_not_rerun`, `test_fr_m12_restore_file_holds_no_environment`.
+
 ## 8. CLI (C)
 - 연결 하나의 첫 요청만 넘길 수 있다. 같은 연결을 재사용(keep-alive)한 두 번째 이후의 스트림 요청은 넘기지 않고 매니저가 중계하므로 매니저와 함께 끝난다. 스트림을 구독하는 클라이언트는 새 연결을 써야 한다.
 
@@ -494,6 +515,7 @@ INTENT D6, PROTOCOL §3.7. 사용자 결정: "스트림만 넘김". 매니저는
 | `darkpyonix kernel FILE [--python PATH]` | 실행 없이 커널만 띄움 |
 | `darkpyonix share FILE --capabilities read,history[,execute,edit,manage]` | 공유 토큰 발급(전용 매니저). 능력 이름은 FR-A3 |
 | `darkpyonix manager [--ephemeral\|--dedicated] [--host H] [--port P] [--idle-timeout S]` | 매니저 실행. 기본은 `--ephemeral`(FR-M3: 루프백, 유휴 시 종료, 주소와 토큰은 표준 출력으로), `--dedicated`는 FR-M4. 둘을 함께 주면 오류입니다 |
+| `darkpyonix term new [--cwd D] [--size RxC] [--project P] [--tag k=v]... [--env K=V]... [-- argv]`, `term list [--project P] [--json]`, `term attach ID`, `term kill ID [--signal S]`, `term rm ID`, `term restore` | 영구 터미널(FR-M11, FR-M12). 앞단은 패키지의 `darkpyonix._term`이고 이 명령은 그것을 그대로 부릅니다 |
 | `darkpyonix service install --dedicated [--host H] [--port P]`, `service uninstall`, `service status` | 전용 매니저를 사용자 서비스로 등록·제거·조회(FR-M7) |
 | `darkpyonix editor install --runtime ose --release T \| --runtime vsc --accept-server-license-terms [--code P] \| --runtime script --script F`, `editor use ose\|vsc\|script`, `editor autostart on\|off`, `editor status` | 에디터 서버 설치와 설정(FR-M8, 구현 대기 #162) |
 

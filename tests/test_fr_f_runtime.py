@@ -59,9 +59,9 @@ def kernel():
 # Kernel-process modules (flat, private, in the package root). The runtime API must never load
 # any of them, except the tiny host-context module it talks to.
 KERNEL_MODULES = (
-    "__main__", "_capture", "_client", "_collab", "_discovery", "_display", "_document", "_events",
+    "__main__", "_capture", "_client", "_collab", "_conpty", "_discovery", "_display", "_document", "_events",
     "_executor", "_figures", "_hostctx", "_launcher", "_lock", "_model", "_mplbackend", "_peer", "_protocol",
-    "_runs", "_server", "_streams", "_tokens", "_winpipe", "_wsync",
+    "_runs", "_server", "_streams", "_term", "_term_keeper", "_tokens", "_winpipe", "_wsync",
 )
 
 
