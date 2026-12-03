@@ -115,5 +115,8 @@ jobs:
           # Nothing went to the user's own VS Code CLI data dir.
           test ! -e "$VSCODE_CLI_DATA_DIR/serve-web"
 
+          # The presets restarted vsc; launch waits until it answers again.
+          curl -fsS -m 120 -X POST -H "$auth" -H 'content-type: application/json' -d '{}' "$url/api/editor/vsc/launch"
+          echo
           page=$(curl -fsS -m 120 -H "$auth" "$url/ide/vsc/")
           echo "$page" | grep -q workbench || { echo "no workbench page"; echo "$page" | head -c 2000; exit 1; }

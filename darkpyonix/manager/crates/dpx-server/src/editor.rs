@@ -817,7 +817,10 @@ async fn run_once(
                     status.send_replace((RunState::Running, None));
                     if inst.cli == ServerCli::VscServer {
                         // `code serve-web` fetches its server on the first request (FR-M10).
-                        tokio::spawn(request_server(target.clone(), runtime.to_string()));
+                        tokio::spawn(tokio::time::timeout(
+                            SERVER_FETCH_TIMEOUT,
+                            request_server(target.clone(), runtime.to_string()),
+                        ));
                     }
                 }
             }
@@ -1375,12 +1378,14 @@ async fn ensure_server_cli(editors: &Editors, runtime: &str, inst: &Installed) -
         if cli.is_file() {
             return Ok(());
         }
-        let Some(target) = editors.endpoint(runtime) else {
+        let starting = editors.status(runtime).0 == RunState::Starting;
+        let target = editors.endpoint(runtime);
+        if target.is_none() && !starting {
             return Err(server_missing(format!(
                 "{runtime} has not fetched its server {} yet and is not running; launch it, then send again",
                 inst.commit
             )));
-        };
+        }
         if Instant::now() >= deadline {
             return Err(server_missing(format!(
                 "{runtime} did not fetch its server {} within {}s",
@@ -1388,7 +1393,11 @@ async fn ensure_server_cli(editors: &Editors, runtime: &str, inst: &Installed) -
                 SERVER_FETCH_TIMEOUT.as_secs()
             )));
         }
-        request_server(target, runtime.to_string()).await;
+        if let Some(target) = target {
+            // `serve-web` may hold the answer until its download ends: never past the deadline.
+            let left = deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(left, request_server(target, runtime.to_string())).await;
+        }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
