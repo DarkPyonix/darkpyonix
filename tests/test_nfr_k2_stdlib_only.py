@@ -22,7 +22,7 @@ faulthandler fcntl fnmatch functools gc getpass glob gzip hashlib heapq hmac htm
 inspect io ipaddress itertools json keyword linecache locale logging marshal math mimetypes msvcrt
 multiprocessing numbers operator os pathlib pickle platform posixpath pprint queue random re
 reprlib secrets select selectors shlex shutil signal site socket socketserver sqlite3 stat string
-struct subprocess sys sysconfig tempfile textwrap threading time timeit token tokenize tomllib traceback
+struct subprocess sys sysconfig tempfile termios textwrap threading time timeit token tokenize tomllib traceback tty pty
 types typing unicodedata urllib uuid warnings weakref winreg zipfile zlib
 """.split())
 STDLIB = set(getattr(sys, "stdlib_module_names", ())) | _FALLBACK
