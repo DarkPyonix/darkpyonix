@@ -1821,7 +1821,9 @@ paths:
       summary: Install one extension into the runtime
       description: 'Runs the runtime''s `--install-extension publisher.name[@version]` against its data dir
 
-        (Open VSX for `ose`, the Microsoft marketplace for `vsc`). With `vsix` (a SHA-256), installs the
+        (Open VSX for `ose`, the Microsoft marketplace for `vsc`). For `vsc` the CLI is the web server
+
+        `code serve-web` fetched for its commit, not `code serve-web` itself. With `vsix` (a SHA-256), installs the
 
         VSIX stored by `PUT /api/editor/vsix/{sha256}` instead of asking a gallery; `422`
 
@@ -2080,9 +2082,13 @@ components:
         pattern: ^[A-Za-z0-9_.:-]{1,64}$
   responses:
     EditorConflict:
-      description: '`conflict`: the runtime is not installed, the manager is ephemeral, or `vsc` was asked to
+      description: '`conflict`: the runtime is not installed, or the manager is ephemeral.
 
-        install extensions.'
+        `editor_server_missing`: `vsc` only. Its extension CLI is the web server that `code serve-web`
+
+        fetched for the installed commit into the manager''s `--cli-data-dir`, and that server is not
+
+        there: `vsc` is not running, or did not fetch it within 120 s. Launch `vsc`, then send again.'
       content:
         application/json:
           schema:
@@ -2726,6 +2732,7 @@ components:
               - vsix_missing
               - vsix_hash_mismatch
               - payload_too_large
+              - editor_server_missing
             message:
               type: string
             data:
