@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 import { base64url } from "../src/util";
-import { call, irohRecord, linkDevice, linkDeviceTokens, makeDeps, newDevice, signIn } from "./helpers";
+import { call, freshWindow, irohRecord, linkDevice, linkDeviceTokens, makeDeps, newDevice, signIn } from "./helpers";
 
 const RELAY = "https://relay.example/";
 
@@ -67,10 +67,11 @@ describe("address directory", () => {
     const a = await newDevice();
     await linkDevice(deps, { cookie }, a);
     const statuses: number[] = [];
+    await freshWindow();
     for (let ts = 1n; ts <= 31n; ts++) {
       statuses.push((await call(deps, "PUT", `/pkarr/${a.z32}`, { body: await irohRecord(a, RELAY, [], ts) })).status);
     }
     expect(statuses.slice(0, 30).every((s) => s === 204)).toBe(true);
     expect(statuses[30]).toBe(429);
-  });
+  }, 120_000);
 });

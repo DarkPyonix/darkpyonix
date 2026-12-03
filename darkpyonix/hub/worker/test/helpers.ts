@@ -236,3 +236,10 @@ export async function irohRecord(device: Device, relay: string, addrs: string[],
   const dns = dnsTxtPacket([{ name, txt: `relay=${relay}` }, ...addrs.map((a) => ({ name, txt: `addr=${a}` }))]);
   return signedPayload(device, dns, timestampUs);
 }
+
+/** The local rate limiter counts in fixed 60 s windows aligned to the wall clock. A burst that
+ * crossed a boundary would start a new count, so each burst starts with `needMs` of its window left. */
+export async function freshWindow(needMs = 15_000, periodMs = 60_000) {
+  const left = periodMs - (Date.now() % periodMs);
+  if (left < needMs) await new Promise(r => setTimeout(r, left + 50));
+}
