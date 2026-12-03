@@ -14,6 +14,7 @@ import secrets
 import selectors
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -332,10 +333,43 @@ def remove(term_id: str) -> None:
 DETACH_KEY = b"\x1d"  # Ctrl-]
 
 
+def _exit_code(body: Dict[str, Any]) -> int:
+    """The child's exit as a process exit code: its code, or 128 + the signal that ended it."""
+    if body.get("code") is not None:
+        return int(body["code"])
+    if body.get("signal") is not None:
+        return 128 + int(body["signal"])
+    return 1
+
+
+def run(argv: Optional[Sequence[str]] = None, command: Optional[str] = None,
+        cwd: Optional[str] = None, project: Optional[str] = None,
+        tags: Optional[Dict[str, str]] = None) -> int:
+    """``term run``: a new ``command`` terminal, attached here; returns the child's exit code.
+
+    ``command`` runs through the user's shell, as ``sh -c`` would (VS Code's automationProfile).
+    """
+    if command is not None:
+        shell = login_shell()[0]
+        argv = [shell, "/c", command] if os.name == "nt" else [shell, "-c", command]
+    if not argv:
+        raise TermError("bad_request", "term run needs -c COMMAND or argv")
+    size = (24, 80)
+    try:
+        got = os.get_terminal_size(1)
+        size = (got.lines, got.columns)
+    except OSError:
+        pass
+    info = new(list(argv), cwd=cwd, rows=size[0], cols=size[1], project=project, tags=tags,
+               kind="command")
+    return attach(info["term_id"])
+
+
 def attach(term_id: str) -> int:
     """Attach this terminal to the persistent one until Ctrl-] (FR-M11). The keeper's output
     goes to stdout, stdin goes to the shell, and this terminal's size follows. Detaching, or the
-    connection ending, leaves the persistent terminal as it is."""
+    connection ending, leaves the persistent terminal as it is: 0. When the child exits while
+    attached, returns its exit code (128 + signal). The end of stdin only stops the input."""
     info = _find(term_id)
     c = Client(info["control"])
     if os.name == "nt" or not os.isatty(0):
@@ -366,7 +400,8 @@ def attach(term_id: str) -> int:
                 if key.data == "in":
                     data = os.read(stdin, 65536)
                     if not data:
-                        return 0
+                        sel.unregister(stdin)  # no more input; the output goes on until EXIT
+                        continue
                     if DETACH_KEY in data:
                         before = data.split(DETACH_KEY, 1)[0]
                         if before:
@@ -381,6 +416,8 @@ def attach(term_id: str) -> int:
                         kind, body = got
                         if kind in (OUTPUT, SNAPSHOT):
                             os.write(stdout, body["data"])
+                        elif kind == EXIT:
+                            return _exit_code(body)
                         if not c.buf:
                             break
     except TermError as e:
@@ -391,6 +428,73 @@ def attach(term_id: str) -> int:
         if saved is not None:
             termios.tcsetattr(stdin, termios.TCSADRAIN, saved)
         c.close()
+
+
+def _check_own_socket(control: str) -> None:
+    """POSIX side of the account check (PROTOCOL §3.2) for ``attach --frames``: the socket and
+    its folder belong to this user and the folder is closed to other users' writes."""
+    st = os.lstat(control)
+    folder = os.path.dirname(control)
+    dst = os.lstat(folder)
+    uid = os.getuid()
+    if not stat.S_ISSOCK(st.st_mode):
+        raise TermError("forbidden", "%s is not a socket" % control)
+    if st.st_uid != uid or dst.st_uid != uid:
+        raise TermError("forbidden", "%s belongs to another user" % control)
+    if not stat.S_ISDIR(dst.st_mode) or dst.st_mode & 0o022:
+        raise TermError("forbidden", "%s is open to other users" % folder)
+
+
+def attach_frames(term_id: str) -> int:
+    """Relay the keeper's socket over stdio, byte for byte (FR-M11 ``attach --frames``): the
+    caller writes every frame, ``HELLO`` first. Refused (1, the reason on stderr) unless the
+    keeper runs as this account: the socket check on POSIX, the pipe server's SID on Windows.
+    Ends with 0 when the keeper closes the connection or stdin ends; the terminal goes on."""
+    from darkpyonix import _winpipe
+    try:
+        control = _find(term_id)["control"]
+        if not _winpipe.is_pipe_name(control):
+            _check_own_socket(control)
+        sock = _connect(control, 5.0)
+    except (TermError, OSError) as e:
+        print("darkpyonix term: %s" % e, file=sys.stderr)
+        return 1
+    sock.settimeout(None)
+    stdin, stdout = 0, 1
+    if os.name == "nt":  # pragma: no cover - needs Windows
+        import msvcrt
+        msvcrt.setmode(stdin, os.O_BINARY)  # type: ignore[attr-defined]
+        msvcrt.setmode(stdout, os.O_BINARY)  # type: ignore[attr-defined]
+
+    def pump_input() -> None:
+        try:
+            while True:
+                data = os.read(stdin, 65536)
+                if not data:
+                    break
+                sock.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)  # wakes the reader below
+            except OSError:
+                pass
+
+    threading.Thread(target=pump_input, name="term-frames-in", daemon=True).start()
+    try:
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            view = memoryview(data)
+            while view:
+                view = view[os.write(stdout, view):]
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    return 0
 
 
 def _attach_threaded(c: Client) -> int:
@@ -405,7 +509,7 @@ def _attach_threaded(c: Client) -> int:
             while not done.is_set():
                 data = os.read(stdin, 65536)
                 if not data:
-                    break
+                    return  # no more input; the output goes on until EXIT
                 if DETACH_KEY in data:
                     before = data.split(DETACH_KEY, 1)[0]
                     if before:
@@ -413,7 +517,7 @@ def _attach_threaded(c: Client) -> int:
                     break
                 c.input(data)
         except (OSError, TermError):
-            pass
+            return
         done.set()
 
     threading.Thread(target=pump_input, name="dkp-attach-in", daemon=True).start()
@@ -433,6 +537,8 @@ def _attach_threaded(c: Client) -> int:
             kind, body = got
             if kind in (OUTPUT, SNAPSHOT):
                 os.write(stdout, body["data"])
+            elif kind == EXIT:
+                return _exit_code(body)
         return 0
     except TermError as e:
         if e.code == "closed":
@@ -489,7 +595,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_kill.add_argument("term_id")
     p_kill.add_argument("--signal")
     p_attach = sub.add_parser("attach")
+    p_attach.add_argument("--frames", action="store_true")
     p_attach.add_argument("term_id")
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--cwd")
+    p_run.add_argument("--project")
+    p_run.add_argument("--tag", action="append", default=[])
+    p_run.add_argument("-c", dest="command")
+    p_run.add_argument("argv", nargs=argparse.REMAINDER)
     p_rm = sub.add_parser("rm")
     p_rm.add_argument("term_id")
     sub.add_parser("restore")
@@ -514,7 +627,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sig = getattr(signal, a.signal) if a.signal and hasattr(signal, a.signal) else (int(a.signal) if a.signal else None)
             kill(a.term_id, sig)
         elif a.cmd == "attach":
-            return attach(a.term_id)
+            return attach_frames(a.term_id) if a.frames else attach(a.term_id)
+        elif a.cmd == "run":
+            return run([x for x in a.argv if x != "--"] or None, command=a.command, cwd=a.cwd,
+                       project=a.project, tags=dict(t.split("=", 1) for t in a.tag))
         elif a.cmd == "rm":
             remove(a.term_id)
         elif a.cmd == "restore":
