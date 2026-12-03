@@ -151,16 +151,25 @@ class _PosixPty:
             signum = getattr(signal, sig)
         elif isinstance(sig, int):
             signum = sig
-        try:
-            os.killpg(self.pid, signum)
-        except OSError:
-            pass
+        self._signal_groups(signum)
 
     def force_kill(self) -> None:
+        self._signal_groups(signal.SIGKILL)
+
+    def _signal_groups(self, signum: int) -> None:
+        """The shell's group, and the terminal's foreground job when it is another group."""
+        groups = [self.pid]
         try:
-            os.killpg(self.pid, signal.SIGKILL)
+            fg = os.tcgetpgrp(self.fd)
+            if fg > 0 and fg != self.pid:
+                groups.insert(0, fg)
         except OSError:
             pass
+        for group in groups:
+            try:
+                os.killpg(group, signum)
+            except OSError:
+                pass
 
     def finish(self) -> Dict[str, Any]:
         try:

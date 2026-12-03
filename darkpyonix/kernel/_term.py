@@ -332,10 +332,43 @@ def remove(term_id: str) -> None:
 DETACH_KEY = b"\x1d"  # Ctrl-]
 
 
+def _exit_code(body: Dict[str, Any]) -> int:
+    """The child's exit as a process exit code: its code, or 128 + the signal that ended it."""
+    if body.get("code") is not None:
+        return int(body["code"])
+    if body.get("signal") is not None:
+        return 128 + int(body["signal"])
+    return 1
+
+
+def run(argv: Optional[Sequence[str]] = None, command: Optional[str] = None,
+        cwd: Optional[str] = None, project: Optional[str] = None,
+        tags: Optional[Dict[str, str]] = None) -> int:
+    """``term run``: a new ``command`` terminal, attached here; returns the child's exit code.
+
+    ``command`` runs through the user's shell, as ``sh -c`` would (VS Code's automationProfile).
+    """
+    if command is not None:
+        shell = login_shell()[0]
+        argv = [shell, "/c", command] if os.name == "nt" else [shell, "-c", command]
+    if not argv:
+        raise TermError("bad_request", "term run needs -c COMMAND or argv")
+    size = (24, 80)
+    try:
+        got = os.get_terminal_size(1)
+        size = (got.lines, got.columns)
+    except OSError:
+        pass
+    info = new(list(argv), cwd=cwd, rows=size[0], cols=size[1], project=project, tags=tags,
+               kind="command")
+    return attach(info["term_id"])
+
+
 def attach(term_id: str) -> int:
     """Attach this terminal to the persistent one until Ctrl-] (FR-M11). The keeper's output
     goes to stdout, stdin goes to the shell, and this terminal's size follows. Detaching, or the
-    connection ending, leaves the persistent terminal as it is."""
+    connection ending, leaves the persistent terminal as it is: 0. When the child exits while
+    attached, returns its exit code (128 + signal). The end of stdin only stops the input."""
     info = _find(term_id)
     c = Client(info["control"])
     if os.name == "nt" or not os.isatty(0):
@@ -366,7 +399,8 @@ def attach(term_id: str) -> int:
                 if key.data == "in":
                     data = os.read(stdin, 65536)
                     if not data:
-                        return 0
+                        sel.unregister(stdin)  # no more input; the output goes on until EXIT
+                        continue
                     if DETACH_KEY in data:
                         before = data.split(DETACH_KEY, 1)[0]
                         if before:
@@ -381,6 +415,8 @@ def attach(term_id: str) -> int:
                         kind, body = got
                         if kind in (OUTPUT, SNAPSHOT):
                             os.write(stdout, body["data"])
+                        elif kind == EXIT:
+                            return _exit_code(body)
                         if not c.buf:
                             break
     except TermError as e:
@@ -405,7 +441,7 @@ def _attach_threaded(c: Client) -> int:
             while not done.is_set():
                 data = os.read(stdin, 65536)
                 if not data:
-                    break
+                    return  # no more input; the output goes on until EXIT
                 if DETACH_KEY in data:
                     before = data.split(DETACH_KEY, 1)[0]
                     if before:
@@ -413,7 +449,7 @@ def _attach_threaded(c: Client) -> int:
                     break
                 c.input(data)
         except (OSError, TermError):
-            pass
+            return
         done.set()
 
     threading.Thread(target=pump_input, name="dkp-attach-in", daemon=True).start()
@@ -433,6 +469,8 @@ def _attach_threaded(c: Client) -> int:
             kind, body = got
             if kind in (OUTPUT, SNAPSHOT):
                 os.write(stdout, body["data"])
+            elif kind == EXIT:
+                return _exit_code(body)
         return 0
     except TermError as e:
         if e.code == "closed":
@@ -490,6 +528,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_kill.add_argument("--signal")
     p_attach = sub.add_parser("attach")
     p_attach.add_argument("term_id")
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--cwd")
+    p_run.add_argument("--project")
+    p_run.add_argument("--tag", action="append", default=[])
+    p_run.add_argument("-c", dest="command")
+    p_run.add_argument("argv", nargs=argparse.REMAINDER)
     p_rm = sub.add_parser("rm")
     p_rm.add_argument("term_id")
     sub.add_parser("restore")
@@ -515,6 +559,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             kill(a.term_id, sig)
         elif a.cmd == "attach":
             return attach(a.term_id)
+        elif a.cmd == "run":
+            return run([x for x in a.argv if x != "--"] or None, command=a.command, cwd=a.cwd,
+                       project=a.project, tags=dict(t.split("=", 1) for t in a.tag))
         elif a.cmd == "rm":
             remove(a.term_id)
         elif a.cmd == "restore":
