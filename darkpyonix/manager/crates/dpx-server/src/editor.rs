@@ -39,6 +39,8 @@ pub const USED_TICKET_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest wait for one `--install-extension` run.
 const EXTENSION_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a `vsc` extension call waits for `code serve-web` to fetch its server (FR-M10).
+const SERVER_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// A child that ran this long is healthy again: the next crash restarts after `BACKOFF_FIRST`.
@@ -136,6 +138,18 @@ pub struct Installed {
     pub unsigned_extensions: bool,
     pub commit: String,
     pub version: String,
+    /// The program of the runtime's extension CLI (FR-M10).
+    pub cli: ServerCli,
+}
+
+/// Which program installs, lists and removes a runtime's extensions (SPEC FR-M10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerCli {
+    /// The runtime's own program with its `pre_args` (OSE, a Manual Script server).
+    Program,
+    /// The web server `code serve-web` fetched for the installed commit into the manager's
+    /// `--cli-data-dir`: `code serve-web` itself has no extension CLI.
+    VscServer,
 }
 
 impl EditorConfig {
@@ -172,6 +186,7 @@ impl EditorConfig {
                 unsigned_extensions: true,
                 commit: o.commit.clone(),
                 version: o.version.clone(),
+                cli: ServerCli::Program,
             }),
             "vsc" => self.vsc.as_ref().map(|v| Installed {
                 program: v.code.clone(),
@@ -180,6 +195,7 @@ impl EditorConfig {
                 unsigned_extensions: false,
                 commit: v.commit.clone(),
                 version: v.version.clone(),
+                cli: ServerCli::VscServer,
             }),
             "script" => self.script.as_ref().map(|s| Installed {
                 program: s.program.clone(),
@@ -188,6 +204,7 @@ impl EditorConfig {
                 unsigned_extensions: false,
                 commit: s.commit.clone(),
                 version: s.version.clone(),
+                cli: ServerCli::Program,
             }),
             _ => None,
         }
@@ -212,6 +229,38 @@ pub fn editor_dir(home: &Path) -> PathBuf {
 /// `--server-data-dir`: settings and extensions of one runtime.
 pub fn data_dir(home: &Path, runtime: &str) -> PathBuf {
     editor_dir(home).join("data").join(runtime)
+}
+
+/// `--cli-data-dir` of `code serve-web`: where the user's VS Code CLI keeps the servers it fetches.
+pub fn vsc_cli_dir(home: &Path) -> PathBuf {
+    editor_dir(home).join("vsc-cli")
+}
+
+/// The extension CLI of the server `code serve-web` fetched for `commit` (VS Code CLI
+/// `serve_web.rs`: `<cli-data-dir>/serve-web/<commit>/bin/<server entry point>`).
+pub fn vsc_server_cli(home: &Path, commit: &str) -> PathBuf {
+    let name = if cfg!(windows) { "code-server.cmd" } else { "code-server" };
+    vsc_cli_dir(home)
+        .join("serve-web")
+        .join(commit)
+        .join("bin")
+        .join(name)
+}
+
+/// The arguments after `pre_args` that pin `code serve-web` to the manager's CLI data dir and the
+/// installed commit (FR-M10); none for the other runtimes.
+fn serve_args(inst: &Installed, home: &Path) -> Vec<String> {
+    if inst.cli != ServerCli::VscServer {
+        return Vec::new();
+    }
+    let mut a = vec![
+        "--cli-data-dir".to_string(),
+        vsc_cli_dir(home).to_string_lossy().into_owned(),
+    ];
+    if !inst.commit.is_empty() {
+        a.extend(["--commit-id".to_string(), inst.commit.clone()]);
+    }
+    a
 }
 
 /// The path the runtime is served under (and its `--server-base-path`).
@@ -259,6 +308,7 @@ fn user_id() -> u32 {
 /// The flags every start passes (FR-M9).
 pub fn server_args(inst: &Installed, home: &Path, runtime: &str, socket: &Path) -> Vec<String> {
     let mut a = inst.pre_args.clone();
+    a.extend(serve_args(inst, home));
     a.extend([
         "--without-connection-token".to_string(),
         "--socket-path".into(),
@@ -291,6 +341,7 @@ pub fn token_path(home: &Path, runtime: &str) -> PathBuf {
 /// The flags of a loopback start: the token is read from `token_file`, never passed (FR-M9).
 pub fn loopback_args(inst: &Installed, home: &Path, runtime: &str, port: u16, token_file: &Path) -> Vec<String> {
     let mut a = inst.pre_args.clone();
+    a.extend(serve_args(inst, home));
     a.extend([
         "--host".to_string(),
         "127.0.0.1".into(),
@@ -764,10 +815,28 @@ async fn run_once(
                     ready = true;
                     *endpoint.lock().unwrap_or_else(|p| p.into_inner()) = Some(target.clone());
                     status.send_replace((RunState::Running, None));
+                    if inst.cli == ServerCli::VscServer {
+                        // `code serve-web` fetches its server on the first request (FR-M10).
+                        tokio::spawn(request_server(target.clone(), runtime.to_string()));
+                    }
                 }
             }
         }
     }
+}
+
+/// One request to the runtime's base path, its answer dropped: makes `code serve-web` fetch the
+/// server of its commit (FR-M10).
+async fn request_server(target: Endpoint, runtime: String) {
+    let Ok(req) = axum::http::Request::builder()
+        .method("GET")
+        .uri(base_path(&runtime))
+        .header(header::HOST, "localhost")
+        .body(axum::body::Body::empty())
+    else {
+        return;
+    };
+    let _ = forward(target, req).await;
 }
 
 async fn answers(target: &Endpoint) -> bool {
@@ -1191,7 +1260,8 @@ pub async fn install_extension(
         };
         let args = install_args(&st.editors.home, &ext)?;
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        run_server_cli(&inst, &data, &args)
+        ensure_server_cli(&st.editors, rt, &inst).await?;
+        run_server_cli(&st.editors.home, &inst, &data, &args)
             .await
             .map_err(|out| extension_failed(&ext.id, "installed", out))?;
         Ok((StatusCode::OK, Json(json!({"installed": true}))).into_response())
@@ -1229,11 +1299,12 @@ pub async fn delete_extension(
             ));
         };
         let data = data_dir(&st.editors.home, rt);
-        let listed = run_server_cli(&inst, &data, &["--list-extensions", "--show-versions"])
+        ensure_server_cli(&st.editors, rt, &inst).await?;
+        let listed = run_server_cli(&st.editors.home, &inst, &data, &["--list-extensions", "--show-versions"])
             .await
             .map_err(|out| extension_failed(&id, "removed", out))?;
         if parse_extension_list(&listed).contains_key(&id.to_ascii_lowercase()) {
-            run_server_cli(&inst, &data, &["--uninstall-extension", &id])
+            run_server_cli(&st.editors.home, &inst, &data, &["--uninstall-extension", &id])
                 .await
                 .map_err(|out| extension_failed(&id, "removed", out))?;
         }
@@ -1283,15 +1354,58 @@ pub fn disable_signature_checks(data: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn server_missing(why: String) -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, "editor_server_missing", why)
+}
+
+/// For `vsc`: makes sure the server `code serve-web` fetched for the installed commit is there,
+/// asking the running `serve-web` for it and waiting up to `SERVER_FETCH_TIMEOUT` (FR-M10).
+async fn ensure_server_cli(editors: &Editors, runtime: &str, inst: &Installed) -> Result<(), ApiError> {
+    if inst.cli != ServerCli::VscServer {
+        return Ok(());
+    }
+    if inst.commit.is_empty() {
+        return Err(server_missing(format!(
+            "the {runtime} install names no commit; run `darkpyonix editor install --runtime {runtime}` again"
+        )));
+    }
+    let cli = vsc_server_cli(&editors.home, &inst.commit);
+    let deadline = Instant::now() + SERVER_FETCH_TIMEOUT;
+    loop {
+        if cli.is_file() {
+            return Ok(());
+        }
+        let Some(target) = editors.endpoint(runtime) else {
+            return Err(server_missing(format!(
+                "{runtime} has not fetched its server {} yet and is not running; launch it, then send again",
+                inst.commit
+            )));
+        };
+        if Instant::now() >= deadline {
+            return Err(server_missing(format!(
+                "{runtime} did not fetch its server {} within {}s",
+                inst.commit,
+                SERVER_FETCH_TIMEOUT.as_secs()
+            )));
+        }
+        request_server(target, runtime.to_string()).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Runs the runtime's server CLI against its data dir; `Err` carries the output.
-async fn run_server_cli(inst: &Installed, data: &Path, args: &[&str]) -> Result<String, String> {
+async fn run_server_cli(home: &Path, inst: &Installed, data: &Path, args: &[&str]) -> Result<String, String> {
     crate::util::ensure_private_dir(data).map_err(|e| e.to_string())?;
     if inst.unsigned_extensions {
         disable_signature_checks(data).map_err(|e| e.to_string())?;
     }
-    let mut cmd = tokio::process::Command::new(&inst.program);
+    let (program, pre_args) = match inst.cli {
+        ServerCli::Program => (inst.program.clone(), inst.pre_args.clone()),
+        ServerCli::VscServer => (vsc_server_cli(home, &inst.commit), Vec::new()),
+    };
+    let mut cmd = tokio::process::Command::new(&program);
     without_manager_secrets(&mut cmd);
-    cmd.args(&inst.pre_args)
+    cmd.args(&pre_args)
         .args(args)
         .args(["--server-data-dir", &data.to_string_lossy()])
         .stdin(std::process::Stdio::null())
@@ -1301,7 +1415,7 @@ async fn run_server_cli(inst: &Installed, data: &Path, args: &[&str]) -> Result<
     }
     let out = match tokio::time::timeout(EXTENSION_TIMEOUT, cmd.output()).await {
         Err(_) => return Err(format!("no result within {}s", EXTENSION_TIMEOUT.as_secs())),
-        Ok(Err(e)) => return Err(format!("cannot run {}: {e}", inst.program.display())),
+        Ok(Err(e)) => return Err(format!("cannot run {}: {e}", program.display())),
         Ok(Ok(o)) => o,
     };
     let text = format!(
@@ -1496,7 +1610,7 @@ async fn apply_presets_extension(
             if last.is_none() {
                 return Ok(false);
             }
-            run_server_cli(inst, &data, &["--uninstall-extension", PRESETS_ID])
+            run_server_cli(home, inst, &data, &["--uninstall-extension", PRESETS_ID])
                 .await
                 .map_err(|out| extension_failed(PRESETS_ID, "removed", out))?;
             std::fs::remove_file(&path).map_err(|e| ApiError::internal(e.to_string()))?;
@@ -1512,7 +1626,7 @@ async fn apply_presets_extension(
             }
             std::fs::write(&path, &vsix).map_err(|e| ApiError::internal(e.to_string()))?;
             let spec = path.to_string_lossy().into_owned();
-            if let Err(out) = run_server_cli(inst, &data, &["--install-extension", &spec, "--force"]).await {
+            if let Err(out) = run_server_cli(home, inst, &data, &["--install-extension", &spec, "--force"]).await {
                 // Not installed: the next PUT tries again.
                 let _ = std::fs::remove_file(&path);
                 return Err(extension_failed(PRESETS_ID, "installed", out));
@@ -1585,6 +1699,7 @@ pub async fn put_presets(
                 stored_vsix(&home, h)?;
             }
         }
+        ensure_server_cli(&st.editors, rt, &inst).await?;
         let data = data_dir(&home, rt);
         let presets = Presets {
             extensions: req.extensions,
@@ -1605,7 +1720,7 @@ pub async fn put_presets(
         save(&presets)?;
         let changed = apply_presets_extension(&home, rt, &inst, &presets).await?;
         if !presets.extensions.is_empty() {
-            let listed = run_server_cli(&inst, &data, &["--list-extensions", "--show-versions"])
+            let listed = run_server_cli(&home, &inst, &data, &["--list-extensions", "--show-versions"])
                 .await
                 .map(|out| parse_extension_list(&out))
                 .unwrap_or_default();
@@ -1624,7 +1739,7 @@ pub async fn put_presets(
                 if missing {
                     let args = install_args(&home, e)?;
                     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                    run_server_cli(&inst, &data, &args)
+                    run_server_cli(&home, &inst, &data, &args)
                         .await
                         .map_err(|out| extension_failed(&e.id, "installed", out))?;
                 }
@@ -1867,8 +1982,9 @@ mod tests {
             pre_args: vec!["serve-web".into()],
             accept_license: false,
             unsigned_extensions: false,
-            commit: String::new(),
+            commit: "abc".into(),
             version: String::new(),
+            cli: ServerCli::VscServer,
         };
         let a = server_args(
             &inst,
@@ -1878,6 +1994,9 @@ mod tests {
         );
         assert_eq!(a[0], "serve-web");
         assert!(a.contains(&"--without-connection-token".into()));
+        // The user's `code` fetches the server of the installed commit into the manager's dir.
+        assert!(a.windows(2).any(|w| w == ["--cli-data-dir", "/h/editor/vsc-cli"]));
+        assert!(a.windows(2).any(|w| w == ["--commit-id", "abc"]));
         assert!(a
             .windows(2)
             .any(|w| w == ["--socket-path", "/h/editor/sockets/vsc.sock"]));

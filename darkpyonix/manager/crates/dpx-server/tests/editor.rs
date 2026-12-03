@@ -787,9 +787,90 @@ fn cli_calls(e: &Editor, runtime: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Launches `vsc` and waits until its `code serve-web` has fetched the server of commit `def`.
+async fn launch_vsc(e: &Editor) -> PathBuf {
+    let r = e.s.admin().post("/api/editor/vsc/launch", json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let cli = editor::vsc_server_cli(&e.home, "def");
+    for _ in 0..200 {
+        if cli.is_file() {
+            return cli;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("vsc never fetched its server into {}", cli.display());
+}
+
+#[tokio::test]
+async fn test_fr_m10_vsc_runs_the_fetched_server_cli_not_serve_web() {
+    let e = Editor::start(Mode::Dedicated, false, add_vsc).await;
+    // `code serve-web` has no extension CLI (the fake refuses the flags as the real one lacks them).
+    let refused = std::process::Command::new(e.home.join("bin/code"))
+        .args(["serve-web", "--install-extension", "redhat.vscode-yaml"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    let cli = launch_vsc(&e).await;
+    let vsc = editor::data_dir(&e.home, "vsc");
+    // The user's `code` is pinned to the manager's CLI data dir and the installed commit.
+    let starts: Vec<Vec<String>> = std::fs::read_to_string(vsc.join("starts.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let start = &starts[0];
+    assert_eq!(start[0], "serve-web", "{start:?}");
+    assert!(
+        start.windows(2).any(|w| w[0] == "--cli-data-dir" && Path::new(&w[1]) == editor::vsc_cli_dir(&e.home)),
+        "{start:?}"
+    );
+    assert!(start.windows(2).any(|w| w == ["--commit-id", "def"]), "{start:?}");
+    // Installs, lists and removals run the fetched server, never `serve-web`.
+    let r = e.s.admin().post("/api/editor/vsc/extensions", json!({"id": "redhat.vscode-yaml"})).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = e.s.admin().call("DELETE", "/api/editor/vsc/extensions/redhat.vscode-yaml", None).await;
+    assert_eq!(r.status, 204, "{}", r.text);
+    let calls = cli_calls(&e, "vsc");
+    assert!(calls.len() >= 2, "{calls:?}");
+    for argv in &calls {
+        assert!(!argv.iter().any(|a| a == "serve-web"), "{argv:?}");
+    }
+    let listed = std::process::Command::new(&cli)
+        .args(["--list-extensions", "--show-versions", "--server-data-dir"])
+        .arg(&vsc)
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&listed.stdout).contains("redhat.vscode-yaml"));
+}
+
+#[tokio::test]
+async fn test_fr_m10_vsc_without_its_fetched_server_is_409() {
+    let e = Editor::start(Mode::Dedicated, false, add_vsc).await;
+    // `vsc` is not running and has never fetched its server.
+    e.s.admin()
+        .post("/api/editor/vsc/extensions", json!({"id": "redhat.vscode-yaml"}))
+        .await
+        .error(409, "editor_server_missing");
+    e.s.admin()
+        .call("PUT", "/api/editor/vsc/presets", Some(json!({"theme": "DarkPyonix Dark"})))
+        .await
+        .error(409, "editor_server_missing");
+    e.s.admin()
+        .call("DELETE", "/api/editor/vsc/extensions/redhat.vscode-yaml", None)
+        .await
+        .error(409, "editor_server_missing");
+    assert!(cli_calls(&e, "vsc").is_empty());
+    assert!(editor::load_presets(&e.home, "vsc").is_none(), "nothing is recorded");
+    // Once `vsc` runs, the same request goes through.
+    launch_vsc(&e).await;
+    let r = e.s.admin().post("/api/editor/vsc/extensions", json!({"id": "redhat.vscode-yaml"})).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+}
+
 #[tokio::test]
 async fn test_fr_m10_vsc_installs_the_extension_set() {
     let e = Editor::start(Mode::Dedicated, false, add_vsc).await;
+    let cli = launch_vsc(&e).await;
     let vsc = editor::data_dir(&e.home, "vsc");
     // A gallery id goes to the runtime's CLI with its data dir.
     let r = e.s.admin().post("/api/editor/vsc/extensions", json!({"id": "redhat.vscode-yaml"})).await;
@@ -809,8 +890,8 @@ async fn test_fr_m10_vsc_installs_the_extension_set() {
     });
     let r = e.s.admin().call("PUT", "/api/editor/vsc/presets", Some(body.clone())).await;
     assert_eq!(r.status, 200, "{}", r.text);
-    let listed = std::process::Command::new(e.home.join("bin/code"))
-        .args(["serve-web", "--list-extensions", "--show-versions", "--server-data-dir"])
+    let listed = std::process::Command::new(&cli)
+        .args(["--list-extensions", "--show-versions", "--server-data-dir"])
         .arg(&vsc)
         .output()
         .unwrap();
