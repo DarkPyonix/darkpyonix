@@ -166,3 +166,44 @@ def test_fr_m11_windows_term_attach_types_and_detaches_with_ctrl_bracket(term_ho
     reader.join(5)
     assert b"attach-3" in b"".join(out)
     assert _state(info["term_id"], "running")
+
+
+def test_fr_m11_windows_attach_frames_relays_after_the_sid_check(term_home, scratch):
+    import struct
+    info = _term.new([CMD], cwd=scratch)
+    from conftest import SRC_ROOT
+    env = dict(os.environ, PYTHONPATH=SRC_ROOT)
+    p = subprocess.Popen([sys.executable, "-c", "import sys; from darkpyonix import _term; "
+                          "sys.exit(_term.main(['attach', '--frames', %r]))" % info["term_id"]],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=scratch)
+
+    def read_frame():
+        head = p.stdout.read(4)
+        assert len(head) == 4, p.stderr.read() if p.poll() is not None else b"the relay ended early"
+        (length,) = struct.unpack(">I", head)
+        body = p.stdout.read(length)
+        return body[0], body[1:]
+
+    try:
+        p.stdin.write(_term.jframe(_term.HELLO, {"proto": 1}))
+        p.stdin.flush()
+        kind, _ = read_frame()
+        assert kind == _term.ATTACHED
+        p.stdin.write(_term.frame(_term.INPUT, b"echo fr^ames-7\r\n"))
+        p.stdin.flush()
+        seen = b""
+        deadline = time.monotonic() + 20
+        while b"frames-7" not in seen and time.monotonic() < deadline:
+            kind, body = read_frame()
+            if kind == _term.OUTPUT:
+                seen += body[8:]
+            elif kind == _term.SNAPSHOT:
+                (n,) = struct.unpack(">I", body[:4])
+                seen += body[4 + n:]
+        assert b"frames-7" in seen
+        p.stdin.close()
+        assert p.wait(timeout=15) == 0
+    finally:
+        if p.poll() is None:
+            p.kill()
+    assert _state(info["term_id"], "running")

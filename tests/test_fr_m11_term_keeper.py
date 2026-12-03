@@ -349,3 +349,72 @@ def test_fr_m11_kill_reaches_the_foreground_process_group(term_home, scratch):
         time.sleep(0.1)
     else:
         raise AssertionError("the foreground job %d outlived kill" % fg)
+
+
+# ---------------------------------------------------------------- attach --frames
+
+def _frames_proc(scratch, term_id):
+    import subprocess
+    from conftest import SRC_ROOT
+    code = "import sys; from darkpyonix import _term; sys.exit(_term.main(%r))" % (["attach", "--frames", term_id],)
+    return subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=dict(os.environ, PYTHONPATH=SRC_ROOT), cwd=scratch)
+
+
+def _read_frame(stream):
+    import struct
+    head = stream.read(4)
+    assert len(head) == 4, "the relay ended early"
+    (length,) = struct.unpack(">I", head)
+    body = stream.read(length)
+    return body[0], body[1:]
+
+
+def test_fr_m11_attach_frames_relays_keeper_frames_over_stdio(term_home, scratch):
+    info = _term.new(["/bin/sh"], cwd=scratch, env={"PS1": "$ "})
+    p = _frames_proc(scratch, info["term_id"])
+    try:
+        p.stdin.write(_term.jframe(_term.HELLO, {"proto": 1}))
+        p.stdin.flush()
+        kind, body = _read_frame(p.stdout)
+        assert kind == _term.ATTACHED, (kind, body, p.stderr.read() if p.poll() is not None else b"")
+        assert json.loads(body.decode())["info"]["term_id"] == info["term_id"]
+        p.stdin.write(_term.frame(_term.INPUT, b"echo fr-$((40+2))\n"))
+        p.stdin.flush()
+        seen = b""
+        deadline = time.monotonic() + 15
+        while b"fr-42" not in seen and time.monotonic() < deadline:
+            kind, body = _read_frame(p.stdout)
+            if kind == _term.OUTPUT:
+                seen += body[8:]
+            elif kind == _term.SNAPSHOT:
+                (n,) = __import__("struct").unpack(">I", body[:4])
+                seen += body[4 + n:]
+        assert b"fr-42" in seen
+        p.stdin.close()  # the end of stdin detaches
+        assert p.wait(timeout=10) == 0
+    finally:
+        if p.poll() is None:
+            p.kill()
+    assert [t["state"] for t in _term.list_terms() if t["term_id"] == info["term_id"]] == ["running"]
+
+
+def test_fr_m11_attach_frames_refuses_an_unknown_terminal(term_home, scratch):
+    out = _front_end(scratch, ["attach", "--frames", "t_00000000000000000000"], b"")
+    assert out.returncode == 1
+    assert out.stdout == b""
+    assert b"t_00000000000000000000" in out.stderr
+
+
+def test_fr_m11_attach_frames_refuses_a_socket_folder_open_to_others(term_home, scratch):
+    info = _term.new(["/bin/sh"], cwd=scratch)
+    folder = os.path.dirname(info["control"])
+    mode = os.stat(folder).st_mode & 0o777
+    os.chmod(folder, mode | 0o022)
+    try:
+        out = _front_end(scratch, ["attach", "--frames", info["term_id"]], b"")
+    finally:
+        os.chmod(folder, mode)
+    assert out.returncode == 1
+    assert out.stdout == b""
+    assert b"other users" in out.stderr

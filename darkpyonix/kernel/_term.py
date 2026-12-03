@@ -14,6 +14,7 @@ import secrets
 import selectors
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -429,6 +430,73 @@ def attach(term_id: str) -> int:
         c.close()
 
 
+def _check_own_socket(control: str) -> None:
+    """POSIX side of the account check (PROTOCOL §3.2) for ``attach --frames``: the socket and
+    its folder belong to this user and the folder is closed to other users' writes."""
+    st = os.lstat(control)
+    folder = os.path.dirname(control)
+    dst = os.lstat(folder)
+    uid = os.getuid()
+    if not stat.S_ISSOCK(st.st_mode):
+        raise TermError("forbidden", "%s is not a socket" % control)
+    if st.st_uid != uid or dst.st_uid != uid:
+        raise TermError("forbidden", "%s belongs to another user" % control)
+    if not stat.S_ISDIR(dst.st_mode) or dst.st_mode & 0o022:
+        raise TermError("forbidden", "%s is open to other users" % folder)
+
+
+def attach_frames(term_id: str) -> int:
+    """Relay the keeper's socket over stdio, byte for byte (FR-M11 ``attach --frames``): the
+    caller writes every frame, ``HELLO`` first. Refused (1, the reason on stderr) unless the
+    keeper runs as this account: the socket check on POSIX, the pipe server's SID on Windows.
+    Ends with 0 when the keeper closes the connection or stdin ends; the terminal goes on."""
+    from darkpyonix import _winpipe
+    try:
+        control = _find(term_id)["control"]
+        if not _winpipe.is_pipe_name(control):
+            _check_own_socket(control)
+        sock = _connect(control, 5.0)
+    except (TermError, OSError) as e:
+        print("darkpyonix term: %s" % e, file=sys.stderr)
+        return 1
+    sock.settimeout(None)
+    stdin, stdout = 0, 1
+    if os.name == "nt":  # pragma: no cover - needs Windows
+        import msvcrt
+        msvcrt.setmode(stdin, os.O_BINARY)  # type: ignore[attr-defined]
+        msvcrt.setmode(stdout, os.O_BINARY)  # type: ignore[attr-defined]
+
+    def pump_input() -> None:
+        try:
+            while True:
+                data = os.read(stdin, 65536)
+                if not data:
+                    break
+                sock.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)  # wakes the reader below
+            except OSError:
+                pass
+
+    threading.Thread(target=pump_input, name="term-frames-in", daemon=True).start()
+    try:
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            view = memoryview(data)
+            while view:
+                view = view[os.write(stdout, view):]
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    return 0
+
+
 def _attach_threaded(c: Client) -> int:
     """``attach`` where stdin cannot be selected (Windows) or is not a terminal: one thread sends
     stdin to the shell, this one writes the output and follows the console's size."""
@@ -527,6 +595,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_kill.add_argument("term_id")
     p_kill.add_argument("--signal")
     p_attach = sub.add_parser("attach")
+    p_attach.add_argument("--frames", action="store_true")
     p_attach.add_argument("term_id")
     p_run = sub.add_parser("run")
     p_run.add_argument("--cwd")
@@ -558,7 +627,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sig = getattr(signal, a.signal) if a.signal and hasattr(signal, a.signal) else (int(a.signal) if a.signal else None)
             kill(a.term_id, sig)
         elif a.cmd == "attach":
-            return attach(a.term_id)
+            return attach_frames(a.term_id) if a.frames else attach(a.term_id)
         elif a.cmd == "run":
             return run([x for x in a.argv if x != "--"] or None, command=a.command, cwd=a.cwd,
                        project=a.project, tags=dict(t.split("=", 1) for t in a.tag))
