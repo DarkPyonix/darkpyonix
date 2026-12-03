@@ -963,3 +963,24 @@ async fn test_fr_m10_a_vsix_over_the_limit_is_413() {
     }
     assert!(!editor::vsix_path(&e.home, &sha).exists());
 }
+
+/// FR-M9 (#176): the editor server and its CLI calls do not inherit the manager's own secrets;
+/// every other variable still passes.
+#[tokio::test]
+async fn test_fr_m9_editor_does_not_inherit_the_managers_secrets() {
+    // Names no other test reads; set before the manager starts its editor.
+    std::env::set_var("DARKPYONIX_FRM9_TEST_TOKEN", "secret");
+    std::env::set_var("DARKPYONIX_FRM9_TEST_API_KEY", "secret");
+    std::env::set_var("DARKPYONIX_FRM9_TEST_PLAIN", "kept");
+    std::env::set_var("FRM9_TEST_USER_TOKEN", "kept");
+    let e = Editor::start(Mode::Dedicated, true, |_| {}).await;
+    e.wait_state("running").await;
+    let envs = e.lines("env.jsonl");
+    assert!(!envs.is_empty());
+    for names in &envs {
+        let names: Vec<String> = serde_json::from_value(names.clone()).unwrap();
+        assert!(!names.iter().any(|n| n == "DARKPYONIX_FRM9_TEST_TOKEN" || n == "DARKPYONIX_FRM9_TEST_API_KEY"), "{names:?}");
+        assert!(names.iter().any(|n| n == "DARKPYONIX_FRM9_TEST_PLAIN"), "{names:?}");
+        assert!(names.iter().any(|n| n == "FRM9_TEST_USER_TOKEN"), "{names:?}");
+    }
+}
