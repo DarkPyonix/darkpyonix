@@ -419,4 +419,6 @@ SPEC FR-A5, FR-A6, FR-K10, PR-7, INTENT D17. 커널 접근 토큰(초기, 로그
 | `0x85 EXIT` | 키퍼 → 클라이언트 | `{code, signal}`. 키퍼는 연결을 닫지 않습니다(끝난 터미널도 붙을 수 있음) |
 | `0x86 ERROR` | 키퍼 → 클라이언트 | `{code, message}`. `code`는 `bad_frame`, `unsupported_proto`, `conflict` |
 
+파이프 서버의 계정을 읽을 수 없는 클라이언트는 `darkpyonix term attach --frames ID`를 띄워 그 표준 입출력으로 같은 프레임을 주고받습니다. 이 명령이 계정을 확인한 뒤 바이트를 그대로 중계합니다(SPEC FR-M11).
+
 `epoch`는 키퍼가 시작할 때 정하는 무작위 값이고, 오프셋은 그 키퍼가 받은 출력의 바이트 수입니다. 느린 클라이언트의 보낼 몫이 고리 크기를 넘으면 키퍼는 그 클라이언트를 끊고, 클라이언트는 `from_offset`으로 다시 붙습니다. 연결이 끊겨도 터미널은 그대로입니다.
