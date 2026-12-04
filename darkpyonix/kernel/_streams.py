@@ -72,6 +72,7 @@ class _Stream:
         self.method, self.path, self.query, self.headers = request
         self.q = queue.Queue()  # type: queue.Queue
         self.queued = 0
+        self.start_seq = 0  # last event seq before this stream was registered (FR-K9)
         self.closed = False
         self.lock = threading.Lock()
 
@@ -154,6 +155,8 @@ class StreamHub:
         st = _Stream("st_" + secrets.token_hex(6), kind, sock, label, request)
         with self._lock:
             self._streams[st.id] = st
+        # The stream starts here, before the adopt reply: every later event is in its queue.
+        st.start_seq = self._events.seq
         threading.Thread(target=self._run, args=(st,), name="dkp-stream", daemon=True).start()
         return st.id
 
@@ -264,7 +267,7 @@ class StreamHub:
             return
         # The listener already queues live events; the replay below is merged by seq.
         if since is None:
-            cursor = self._events.seq
+            cursor = st.start_seq
             replay, oldest = [], None  # type: List[Dict[str, Any]], Optional[int]
         else:
             replay, oldest = self._events.since(since)

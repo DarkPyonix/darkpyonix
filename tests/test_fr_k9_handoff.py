@@ -174,6 +174,22 @@ def test_fr_k9_label_without_read_blanks_cell_source_on_sse(kernel):
     full.close()
 
 
+def test_fr_k9_sse_gets_events_emitted_right_after_adopt(kernel):
+    info, client = kernel
+    me = {"client_id": "dev_dddddddd", "user": "dave", "nickname": "rest", "capabilities": FULL}
+    streams = []
+    for i in range(20):
+        s = handed(info, "events", events_path(info), label())
+        # No wait for the response head: the adopt reply alone is the start of the stream.
+        client.request("doc.cell.create", {"client": me, "source": "MARK_%02d = %d\n" % (i, i)})
+        streams.append((i, s))
+    for i, s in streams:
+        _, rest = h.read_head(s)
+        data = h.read_until(s, b"MARK_%02d" % i, rest)
+        assert b"MARK_%02d" % i in data
+        s.close()
+
+
 def test_fr_k9_last_event_id_replays_from_the_kernel_ring(kernel):
     info, client = kernel
     client.request("run", {"mode": "all"})
