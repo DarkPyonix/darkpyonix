@@ -433,16 +433,23 @@ class Keeper:
         start = msg.get("from_offset")
         if (isinstance(start, int) and msg.get("epoch") == self.epoch
                 and self.base <= start <= self.live_offset):
-            data = bytes(self.ring[start - self.base:])
-            if data:
-                self._send(c, frame(OUTPUT, struct.pack(">Q", start) + data))
+            self._send_from(c, bytes(self.ring[start - self.base:]), start)
         else:
-            head = json.dumps({"offset": self.live_offset, "size": len(self.ring)}).encode("utf-8")
-            self._send(c, frame(SNAPSHOT, struct.pack(">I", len(head)) + head + bytes(self.ring)))
+            # A snapshot longer than one frame continues as OUTPUT frames (PROTOCOL §7.2).
+            ring = bytes(self.ring)
+            head = json.dumps({"offset": self.live_offset, "size": len(ring)}).encode("utf-8")
+            first = min(len(ring), CHUNK)
+            self._send(c, frame(SNAPSHOT, struct.pack(">I", len(head)) + head + ring[:first]))
+            self._send_from(c, ring[first:], self.base + first)
         if self.exit is not None:
             self._send(c, jframe(EXIT, {"code": self.exit["code"], "signal": self.exit["signal"]}))
         self.responder.announce_now()
         return True
+
+    def _send_from(self, c: _Client, data: bytes, offset: int) -> None:
+        """Send ``data`` starting at ``offset`` as OUTPUT frames of at most CHUNK bytes."""
+        for pos in range(0, len(data), CHUNK):
+            self._send(c, frame(OUTPUT, struct.pack(">Q", offset + pos) + data[pos:pos + CHUNK]))
 
     def _kill(self, sig: Any) -> None:
         if self.state != "running":
