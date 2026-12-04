@@ -163,3 +163,107 @@ fn fr_m11_attach_frames_to_an_unknown_id_relays_nothing() {
     assert!(out.stdout.is_empty(), "{:?}", out.stdout);
     assert!(!out.stderr.is_empty());
 }
+
+// ---------------------------------------------------------------- SPEC FR-M12
+
+/// A manager process, killed when dropped.
+struct Manager(std::process::Child);
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Starts `darkpyonix manager <mode>` with `DARKPYONIX_MANAGER_TOKEN` set and waits for its
+/// `{url, token, pid}` line, so restore has been started when this returns.
+fn manager(home: &Path, mode: &str, shell: &Path) -> Manager {
+    use std::io::BufRead;
+    let mut args = vec!["manager", mode];
+    if mode == "--dedicated" {
+        args.extend(["--host", "127.0.0.1", "--port", "0"]);
+    }
+    let mut child = cli(home)
+        .env_remove("DARKPYONIX_DISCOVERY")
+        .env("DARKPYONIX_MANAGER_TOKEN", "fr-m12-manager-secret")
+        .env("SHELL", shell)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let m = Manager(child);
+    assert!(line.contains("\"url\""), "manager {mode} start line: {line:?}");
+    m
+}
+
+/// A restore state as a keeper writes it after a reboot killed it (SPEC FR-M12), and a `SHELL`
+/// that records its environment in `cwd/env.txt` and then stays alive.
+fn saved_shell(home: &Path, term_id: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let cwd = home.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let shell = home.join("shell.sh");
+    std::fs::write(&shell, "#!/bin/sh\nenv > env.txt\nexec sleep 300\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let terms = home.join("terms");
+    std::fs::create_dir_all(&terms).unwrap();
+    let state = serde_json::json!({
+        "format": 1, "term_id": term_id, "kind": "shell", "cwd": cwd.to_string_lossy(),
+        "project": null, "title": "", "tags": {}, "size": {"rows": 24, "cols": 80},
+    });
+    std::fs::write(terms.join(format!("{term_id}.restore.json")), state.to_string()).unwrap();
+    shell
+}
+
+/// The keeper restored for `term_id`, as a `Keeper` that is killed when dropped.
+fn restored(home: &Path, term_id: &str) -> Keeper {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(info) = find(home, term_id) {
+            return Keeper { home: home.to_path_buf(), info };
+        }
+        assert!(Instant::now() < deadline, "{term_id} was not restored");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn test_fr_m12_dedicated_manager_restores_terminals_at_start() {
+    let home = scratch_home("term-restore-dedicated");
+    let shell = saved_shell(&home, "t_fr_m12_dedicated");
+    let _m = manager(&home, "--dedicated", &shell);
+    let k = restored(&home, "t_fr_m12_dedicated");
+    assert_eq!(k.info["state"], "running", "{}", k.info);
+    assert_eq!(k.info["cwd"], home.join("work").to_string_lossy().as_ref(), "{}", k.info);
+    assert!(k.info["restored_at"].is_string(), "restored_at missing: {}", k.info);
+}
+
+#[test]
+fn test_fr_m12_restored_shell_has_no_manager_token() {
+    let home = scratch_home("term-restore-no-token");
+    let shell = saved_shell(&home, "t_fr_m12_notoken");
+    let _m = manager(&home, "--dedicated", &shell);
+    let _k = restored(&home, "t_fr_m12_notoken");
+    let env_file = home.join("work/env.txt");
+    wait_until("the restored shell's environment", Duration::from_secs(10), || {
+        std::fs::read_to_string(&env_file).is_ok_and(|s| s.contains("PATH="))
+    });
+    let env = std::fs::read_to_string(&env_file).unwrap();
+    assert!(!env.contains("DARKPYONIX_MANAGER_TOKEN"), "{env}");
+    assert!(!env.contains("fr-m12-manager-secret"), "{env}");
+}
+
+#[test]
+fn test_fr_m12_ephemeral_manager_does_not_restore() {
+    let home = scratch_home("term-restore-ephemeral");
+    let shell = saved_shell(&home, "t_fr_m12_ephemeral");
+    let _m = manager(&home, "--ephemeral", &shell);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(find(&home, "t_fr_m12_ephemeral").is_none(), "an ephemeral manager restored a terminal");
+    assert!(home.join("terms/t_fr_m12_ephemeral.restore.json").exists(), "the restore state must stay");
+}
