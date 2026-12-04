@@ -37,7 +37,7 @@ impl Drop for Keeper {
         let _ = term(&self.home, &["kill", &id, "--signal", "SIGKILL"]);
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if find(&self.home, &id).map_or(true, |t| t["state"] == "exited") {
+            if find(&self.home, &id).is_none_or(|t| t["state"] == "exited") {
                 break;
             }
             std::thread::sleep(Duration::from_millis(200));
