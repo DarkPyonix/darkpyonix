@@ -67,14 +67,15 @@ DarkPyonix 커널 스택의 요구사항과 수용 기준입니다. 근거는 [I
 - 테스트: `test_fr_k8_shutdown_interrupts_running_cell_and_finishes_run`(실행기 쪽), `test_fr_k8_shutdown_is_graceful`(실제 커널 프로세스: 셀이 도는 중에 `shutdown`을 보내면 `bye` 데이터그램, 종료 코드 0, `kernels/` 아래에 `.json` 없음, 잠금을 곧바로 다시 잡을 수 있음, 실행 기록 `interrupted`). "잠금이 남지 않음"은 OS 잠금이 풀린다는 뜻이고, 잠금 파일 자체는 지우지 않습니다(지우면 `flock`과 경합이 생깁니다).
 
 ### FR-K9 넘겨받은 스트림 — `Done` (사용자 결정 2026-10-03, 구현됨 #47, POSIX `fd`와 Windows `share`, Windows 종단 시험 통과: CI 실행 42115113942)
-커널은 매니저가 `adopt`로 넘긴 연결(PROTOCOL §3.7)에 직접 응답합니다. `events`는 SSE, `ws`는 2025 WebSocket 동기화(PROTOCOL §5), `wait`는 실행 대기 응답입니다. 커널은 넘겨받은 요청 바이트를 소켓에서 읽은 것처럼 다루고, 인증하거나 토큰을 검사하지 않습니다. 능력 집합(`label.capabilities`, FR-A3)은 보낼 내용을 거르는 데만 씁니다. `history`가 없으면 출력과 실행 기록을 보내지 않습니다. `read`가 없으면 셀 소스를 비워 보냅니다. `edit`이 없으면 WebSocket 편집 메시지(`start_typing`)를 받지 않습니다. `streams.close {share_id}`가 오면 그 공유로 넘겨받은 스트림을 모두 닫습니다.
+커널은 매니저가 `adopt`로 넘긴 연결(PROTOCOL §3.7)에 직접 응답합니다. `events`는 SSE, `ws`는 2025 WebSocket 동기화(PROTOCOL §5), `wait`는 실행 대기 응답입니다. 커널은 넘겨받은 요청 바이트를 소켓에서 읽은 것처럼 다루고, 인증하거나 토큰을 검사하지 않습니다. 능력 집합(`label.capabilities`, FR-A3)은 보낼 내용을 거르는 데만 씁니다. `history`가 없으면 출력과 실행 기록을 보내지 않습니다. `read`가 없으면 셀 소스를 비워 보냅니다. `edit`이 없으면 WebSocket 편집 메시지(`start_typing`)를 받지 않습니다. `streams.close {share_id}`가 오면 그 공유로 넘겨받은 스트림을 모두 닫습니다. `since`나 `Last-Event-ID`가 없는 `events` 스트림은 커널이 `adopt`에 답한 뒤에 생긴 이벤트를 하나도 빠짐없이 받습니다. 시작 위치는 커널이 스트림을 등록하는 `adopt` 처리 때 정해지며, 응답 머리를 쓴 시각과는 상관없습니다(#188).
 - 수용 기준(사용 가능한 모든 인터프리터, NFR-K1):
+  - `adopt` 응답을 받자마자 일으킨 이벤트가, 응답 머리를 읽기 전이라도 그 SSE 스트림에 옵니다.
   - POSIX에서 `SCM_RIGHTS`로 넘긴 SSE 연결에 커널이 `200 text/event-stream`과 이벤트를 쓰고, 넘긴 매니저를 `SIGKILL`로 죽인 뒤에도 같은 연결로 이벤트가 계속 옵니다.
   - Windows에서 `socket.share` 형식의 바이트로 넘긴 연결이 같은 결과를 냅니다.
   - 넘겨받은 요청에 틀린 토큰이 들어 있어도 커널은 라벨대로 응답합니다(토큰을 보지 않음).
   - `history`가 없는 라벨(`["read"]`)의 SSE에는 `output` 이벤트가 없습니다.
   - `streams.close`가 그 `share_id`의 스트림만 닫고, 다른 스트림은 그대로입니다.
-- 테스트: `test_fr_k9_adopted_sse_survives_manager_kill`, `test_fr_k9_kernel_ignores_tokens_in_adopted_request`, `test_fr_k9_label_without_history_filters_outputs`, `test_fr_k9_label_without_read_blanks_cell_source_on_sse`(`doc.cell.*`, `doc.reloaded`, `doc.conflict`의 셀 소스를 비움), `test_fr_k9_streams_close_closes_only_that_share`, `test_fr_k9_wait_is_answered_by_the_kernel`, `test_fr_k9_ws_upgrade_is_answered_with_101`(`tests/test_fr_k9_handoff.py`, 사용 가능한 모든 인터프리터). `test_fr_k9_adopted_socket_on_windows`(`tests/test_fr_k9_windows_handoff.py`, Windows에서만 실행하고 다른 곳에서는 건너뜀)
+- 테스트: `test_fr_k9_adopted_sse_survives_manager_kill`, `test_fr_k9_kernel_ignores_tokens_in_adopted_request`, `test_fr_k9_label_without_history_filters_outputs`, `test_fr_k9_label_without_read_blanks_cell_source_on_sse`(`doc.cell.*`, `doc.reloaded`, `doc.conflict`의 셀 소스를 비움), `test_fr_k9_sse_gets_events_emitted_right_after_adopt`, `test_fr_k9_streams_close_closes_only_that_share`, `test_fr_k9_wait_is_answered_by_the_kernel`, `test_fr_k9_ws_upgrade_is_answered_with_101`(`tests/test_fr_k9_handoff.py`, 사용 가능한 모든 인터프리터). `test_fr_k9_adopted_socket_on_windows`(`tests/test_fr_k9_windows_handoff.py`, Windows에서만 실행하고 다른 곳에서는 건너뜀)
 - 상태 메모(#49): `ws`는 `101`, 제어 프레임, 2025 동기화 메시지(PROTOCOL §5)와 `read`·`history` 걸러내기까지 구현됐습니다(`darkpyonix/kernel/_streams.py`, `_wsync.py`). 테스트: `test_fr_k9_ws_streams_close_closes_the_socket`, `test_fr_k9_ws_presence_carries_capabilities`(`tests/test_fr_s9_ws.py`).
 
 ### FR-K10 커널 접근 토큰 보관 — `Done` (사용자 결정 2026-10-04, 구현됨 #48, `tests/test_pr_7_tokens.py` 통과)
