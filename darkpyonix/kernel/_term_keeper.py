@@ -185,6 +185,10 @@ class _PosixPty:
         return {"code": os.WEXITSTATUS(status), "signal": None}
 
 
+class _Taken(Exception):
+    """Another keeper of the same term_id is alive."""
+
+
 class _Client:
     def __init__(self, sock: socket.socket) -> None:
         self.sock = sock
@@ -205,6 +209,7 @@ class Keeper:
         self.restore = bool(spec.get("restore", True)) and self.kind != "command"
         self.agent = spec.get("agent")
         self.restored_at = spec.get("restored_at")
+        self.notice = spec.get("notice")
         self.title = os.path.basename(self.argv[0])
         self.started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self.epoch = secrets.token_hex(8)
@@ -224,6 +229,7 @@ class Keeper:
         self.hook_target = ""
         self._incoming = []  # type: List[socket.socket]  # Windows: pipe connections to register
         self._incoming_lock = threading.Lock()
+        self._lock_fd = -1
         self.responder = _TermResponder(self.info, _home.user_tag())
 
     # ------------------------------------------------------------ state
@@ -468,9 +474,14 @@ class Keeper:
     # ------------------------------------------------------------ main loop
 
     def run(self) -> int:
-        listener, pipes = self._listen()
+        try:
+            listener, pipes = self._listen()
+        except _Taken:
+            return 0  # another keeper already holds this term_id (FR-M12: one keeper per terminal)
         if self.restored_at:
             self.ring += RESTORED_LINE
+        if self.notice:
+            self.ring += ("\x1b[2m%s\x1b[0m\r\n" % self.notice).encode("utf-8")
         self.spawn()
         self.write_restore()
         signal.signal(signal.SIGTERM, lambda *_: self._stop())
@@ -508,13 +519,15 @@ class Keeper:
                 p.stop()
             listener.close()
             if os.name != "nt":
-                for path in (self.control, self.hook):
+                for path in (self.control, self.hook, self.control + ".lock"):
                     try:
                         os.unlink(path)
                     except OSError:
                         pass
             if self.removing:
                 self.drop_restore()
+            if self._lock_fd >= 0:
+                os.close(self._lock_fd)
         return 0
 
     def _stop(self) -> None:
@@ -536,18 +549,32 @@ class Keeper:
 
         POSIX listens on a 0600 Unix socket. On Windows each accepted pipe connection arrives as one
         end of a socket pair (``_winpipe``); ``listener`` is then the wake-up socket that says so.
+
+        Raises ``_Taken`` when another keeper of this ``term_id`` is alive: POSIX holds an exclusive
+        ``flock`` on ``<control>.lock`` for the keeper's life; Windows creates the control pipe as
+        its first instance, which fails while another process owns that name.
         """
         if os.name == "nt":
             from darkpyonix import _winpipe
+            try:
+                control = _winpipe.PipeListener(self.control, self._deliver)
+            except OSError:
+                raise _Taken()
             listener, self._wake = socket.socketpair()
             listener.setblocking(False)
             self.sel.register(listener, selectors.EVENT_READ, "wake")
-            control = _winpipe.PipeListener(self.control, self._deliver)
             hook = _winpipe.PipeListener(self.hook, self._relay_cli)
             control.start()
             hook.start()
             return listener, [control, hook]
         os.makedirs(os.path.dirname(self.control), mode=0o700, exist_ok=True)
+        fd = os.open(self.control + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            raise _Taken()
+        self._lock_fd = fd
         if os.path.lexists(self.control):
             os.unlink(self.control)
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
