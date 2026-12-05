@@ -1,7 +1,7 @@
 // FR-H19: size, quota and abuse limits, reports, operator takedown.
 import { describe, expect, it } from "vitest";
 import { LIMITS } from "../src/notebooks";
-import { call, hubEnv, makeDeps, signIn } from "./helpers";
+import { call, freshWindow, hubEnv, makeDeps, signIn } from "./helpers";
 
 const SECRET = "operator-secret";
 const operator = { OPERATOR_SECRET: SECRET };
@@ -78,21 +78,40 @@ describe("rate limits", () => {
   it("test_fr_h19_rate_limits", async () => {
     const s = await setup();
     const statuses: number[] = [];
+    await freshWindow();
     for (let i = 0; i < 11; i++) statuses.push((await push(s)).status);
     expect(statuses.slice(0, 10).every(x => x === 201)).toBe(true);
     expect(statuses[10]).toBe(429);
     const c = await setup(); // setup created 1 notebook for this fresh account
     const created: number[] = [];
+    await freshWindow();
     for (let i = 0; i < 10; i++) created.push((await call(c.deps, "POST", "/notebooks", { cookie: c.cookie, json: { title: "n" } })).status);
     expect(created.filter(x => x === 429).length).toBeGreaterThan(0);
     const pub = await setup("public"), headers = { "cf-connecting-ip": `reader-${crypto.randomUUID()}` };
     const reads: number[] = [];
+    await freshWindow();
     for (let i = 0; i < 301; i++) reads.push((await call(pub.deps, "GET", pub.path, { headers })).status);
     expect(reads.slice(0, 300).every(x => x === 200)).toBe(true);
     expect(reads[300]).toBe(429);
     // signed-in reads are not anonymous reads
     expect((await call(pub.deps, "GET", pub.path, { headers, cookie: pub.cookie })).status).toBe(200);
-  });
+  }, 120_000);
+});
+
+describe("anonymous list reads", () => {
+  it("test_fr_h19_anonymous_public_list_is_rate_limited_per_address", async () => {
+    const deps = makeDeps(), login = `user${crypto.randomUUID().slice(0, 8)}`;
+    const cookie = await signIn(deps, { id: Math.floor(Math.random() * 1e9), login });
+    expect((await call(deps, "POST", "/notebooks", { cookie, json: { title: "Public", visibility: "public" } })).status).toBe(201);
+    const headers = { "cf-connecting-ip": `lister-${crypto.randomUUID()}` };
+    const reads: number[] = [];
+    await freshWindow();
+    for (let i = 0; i < 301; i++) reads.push((await call(deps, "GET", `/users/${login}/notebooks`, { headers })).status);
+    expect(reads.slice(0, 300).every(x => x === 200)).toBe(true);
+    expect(reads[300]).toBe(429);
+    // signed-in reads are not anonymous reads
+    expect((await call(deps, "GET", `/users/${login}/notebooks`, { headers, cookie })).status).toBe(200);
+  }, 120_000);
 });
 
 describe("report and takedown", () => {
