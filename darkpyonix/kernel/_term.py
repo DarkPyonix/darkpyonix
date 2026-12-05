@@ -12,6 +12,7 @@ import json
 import os
 import secrets
 import selectors
+import shutil
 import signal
 import socket
 import stat
@@ -118,7 +119,7 @@ def new(argv: Optional[Sequence[str]] = None, cwd: Optional[str] = None,
         tags: Optional[Dict[str, str]] = None, env: Optional[Dict[str, str]] = None,
         kind: Optional[str] = None, restore: bool = True, python: Optional[str] = None,
         term_id: Optional[str] = None, restored_at: Optional[str] = None,
-        agent: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        agent: Optional[Dict[str, str]] = None, notice: Optional[str] = None) -> Dict[str, Any]:
     """Start a keeper for a new terminal and return its first announce (FR-M11).
 
     No ``argv`` is the user's login shell (kind ``shell``); with one the kind is ``command``
@@ -136,6 +137,8 @@ def new(argv: Optional[Sequence[str]] = None, cwd: Optional[str] = None,
         spec["restored_at"] = restored_at
     if agent:
         spec["agent"] = agent
+    if notice:
+        spec["notice"] = notice
     child_env = dict(os.environ)
     child_env.update(env or {})
     _launch(spec, child_env, python)
@@ -148,7 +151,9 @@ def restore_all(python: Optional[str] = None) -> List[Dict[str, Any]]:
     """Bring back every terminal whose restore state exists and whose keeper does not answer.
 
     The manager calls this when it starts (FR-M12). Shells come back as the login shell in their
-    cwd, agents with their resume id. Returns the announces of the keepers it started.
+    cwd, agents with their resume id, or a login shell when the agent's CLI is not on PATH. A
+    restore file that cannot be read as format 1 is skipped and kept, with one line on stderr.
+    Returns the announces of the keepers it started.
     """
     folder = terms_dir()
     try:
@@ -162,20 +167,28 @@ def restore_all(python: Optional[str] = None) -> List[Dict[str, Any]]:
         try:
             with open(path, "rb") as f:
                 state = json.loads(f.read().decode("utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            _skip(name, "not readable as JSON (%s)" % e)
             continue
-        term_id = state.get("term_id")
+        term_id = state.get("term_id") if isinstance(state, dict) else None
         if (not isinstance(term_id, str) or state.get("format") != FORMAT
-                or name != term_id + ".restore.json" or term_id in live):
+                or name != term_id + ".restore.json"):
+            _skip(name, "not a format %d restore state for this file name" % FORMAT)
+            continue
+        if term_id in live:
             continue
         kind = state.get("kind")
         agent = state.get("agent")
+        notice = None
         if kind == "shell":
             argv = login_shell()
         elif kind == "agent" and isinstance(agent, dict) and agent.get("kind") in AGENT_RESUME:
             argv = AGENT_RESUME[agent["kind"]](str(agent.get("resume_id", "")))
+            if shutil.which(argv[0]) is None:
+                notice = "%s 명령이 없어 로그인 셸로 띄웠습니다" % argv[0]
+                argv = login_shell()
         else:
-            os.unlink(path)
+            _skip(name, "unknown kind %r" % (kind,))
             continue
         cwd = state.get("cwd")
         if not isinstance(cwd, str) or not os.path.isdir(cwd):
@@ -185,9 +198,13 @@ def restore_all(python: Optional[str] = None) -> List[Dict[str, Any]]:
             argv, cwd=cwd, rows=int(size.get("rows", 24)), cols=int(size.get("cols", 80)),
             project=state.get("project"), tags=state.get("tags") or {}, kind=kind, python=python,
             term_id=term_id, restored_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            agent=agent if kind == "agent" else None,
+            agent=agent if kind == "agent" else None, notice=notice,
         ))
     return started
+
+
+def _skip(name: str, why: str) -> None:
+    sys.stderr.write("darkpyonix term restore: skipped %s: %s; the file is kept\n" % (name, why))
 
 
 # ---------------------------------------------------------------- the keeper socket

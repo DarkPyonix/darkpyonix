@@ -498,3 +498,147 @@ def test_fr_m11_attach_after_more_than_a_frame_of_output_gets_the_ring_in_frames
         replay += body[8:]
         pos += len(body) - 8
     assert pos == live and replay == ring[100 - (live - len(ring)):]
+
+
+# ---------------------------------------------------------------- FR-M12: edge cases and the CLI
+
+def _keepers_of(term_id):
+    """The keeper processes alive for ``term_id`` (their command line carries the spec)."""
+    import subprocess
+    out = subprocess.run(["ps", "-axo", "pid=,args="], capture_output=True, text=True).stdout
+    return [line for line in out.splitlines()
+            if "_term_keeper" in line and '"term_id": "%s"' % term_id in line]
+
+
+def _wait_keepers(term_id, count, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if len(_keepers_of(term_id)) == count:
+            return
+        time.sleep(0.1)
+    assert len(_keepers_of(term_id)) == count, _keepers_of(term_id)
+
+
+def _fake_cli(scratch, name):
+    bin_dir = os.path.join(scratch, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    path = os.path.join(bin_dir, name)
+    with open(path, "w") as f:
+        f.write('#!/bin/sh\necho "fake-%s $*"\nexec /bin/sh\n' % name)
+    os.chmod(path, 0o755)
+    return bin_dir, path
+
+
+def _write_restore(term_id, body):
+    os.makedirs(os.path.dirname(_term.restore_path(term_id)), mode=0o700, exist_ok=True)
+    with open(_term.restore_path(term_id), "w") as f:
+        f.write(body if isinstance(body, str) else json.dumps(body))
+
+
+@pytest.mark.parametrize("agent,expected", [
+    ("codex", b"fake-codex resume r-77"), ("gemini", b"fake-gemini --resume r-77")])
+def test_fr_m12_codex_and_gemini_terminals_resume_with_their_ids(term_home, scratch, monkeypatch,
+                                                                agent, expected):
+    bin_dir, fake = _fake_cli(scratch, agent)
+    monkeypatch.setenv("PATH", bin_dir + os.pathsep + os.environ["PATH"])
+    info = _term.new([fake], cwd=scratch, kind="agent")
+    c = _term.Client(info["control"])
+    c.set_restore({"kind": agent, "resume_id": "r-77"})
+    c.close()
+    time.sleep(0.3)
+    _simulate_reboot(info)
+    assert [t["term_id"] for t in _term.restore_all()] == [info["term_id"]]
+    again = [t for t in _term.list_terms() if t["term_id"] == info["term_id"]][0]
+    c = _term.Client(again["control"])
+    _read_until(c, expected)
+    c.close()
+
+
+def test_fr_m12_restore_twice_starts_one_keeper_per_term(term_home, scratch):
+    info = _term.new(None, cwd=scratch)
+    _simulate_reboot(info)
+    assert [t["term_id"] for t in _term.restore_all()] == [info["term_id"]]
+    assert _term.restore_all() == []
+    _wait_keepers(info["term_id"], 1)
+    time.sleep(0.5)
+    assert len(_keepers_of(info["term_id"])) == 1
+
+
+def test_fr_m12_two_restores_at_once_start_one_keeper(term_home, scratch):
+    import subprocess
+    from conftest import SRC_ROOT
+    info = _term.new(None, cwd=scratch)
+    _simulate_reboot(info)
+    code = "import sys; from darkpyonix import _term; sys.exit(_term.main(['restore']))"
+    env = dict(os.environ, PYTHONPATH=SRC_ROOT)
+    procs = [subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env, cwd=scratch) for _ in range(2)]
+    for p in procs:
+        out, err = p.communicate(timeout=30)
+        assert p.returncode == 0, err
+    time.sleep(1.0)
+    assert len(_keepers_of(info["term_id"])) == 1
+    assert [t["term_id"] for t in _term.list_terms()].count(info["term_id"]) == 1
+
+
+def test_fr_m12_broken_restore_file_is_skipped_and_kept(term_home, scratch, capsys):
+    bad = {"t_notjson00000000000000": "{not json",
+           "t_format2000000000000000": {"format": 2, "term_id": "t_format2000000000000000",
+                                        "kind": "shell", "cwd": scratch},
+           "t_unknownkind00000000000": {"format": 1, "term_id": "t_unknownkind00000000000",
+                                        "kind": "robot", "cwd": scratch}}
+    for term_id, body in bad.items():
+        _write_restore(term_id, body)
+    assert _term.restore_all() == []
+    for term_id in bad:
+        assert os.path.exists(_term.restore_path(term_id))
+    err = capsys.readouterr().err
+    for term_id in bad:
+        assert term_id in err
+
+
+def test_fr_m12_missing_agent_cli_falls_back_to_a_login_shell(term_home, scratch, monkeypatch):
+    empty = os.path.join(scratch, "nobin")
+    os.makedirs(empty)
+    monkeypatch.setenv("PATH", empty + os.pathsep + "/usr/bin:/bin")
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    term_id = "t_noagent000000000000000"
+    agent = {"kind": "gemini", "resume_id": "g-1"}
+    _write_restore(term_id, {"format": 1, "term_id": term_id, "kind": "agent", "cwd": scratch,
+                             "project": None, "title": "gemini", "tags": {},
+                             "size": {"rows": 24, "cols": 80}, "agent": agent})
+    assert [t["term_id"] for t in _term.restore_all()] == [term_id]
+    again = [t for t in _term.list_terms() if t["term_id"] == term_id][0]
+    assert again["argv"] == ["/bin/sh", "-l"]
+    c = _term.Client(again["control"])
+    _read_until(c, b"gemini")
+    c.input(b"echo shell-$((3+4))\n")
+    _read_until(c, b"shell-7")
+    c.close()
+    with open(_term.restore_path(term_id)) as f:
+        assert json.load(f)["agent"] == agent
+
+
+def test_fr_m12_restored_terminal_drops_its_state_when_the_user_exits(term_home, scratch):
+    info = _term.new(None, cwd=scratch)
+    _simulate_reboot(info)
+    _term.restore_all()
+    again = [t for t in _term.list_terms() if t["term_id"] == info["term_id"]][0]
+    assert os.path.exists(_term.restore_path(info["term_id"]))
+    c = _term.Client(again["control"])
+    c.input(b"exit 0\n")
+    deadline = time.monotonic() + 10
+    while os.path.exists(_term.restore_path(info["term_id"])) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    c.close()
+    assert not os.path.exists(_term.restore_path(info["term_id"]))
+
+
+def test_fr_m12_term_restore_cli_prints_the_restored_announces(term_home, scratch):
+    info = _term.new(None, cwd=scratch)
+    _simulate_reboot(info)
+    out = _front_end(scratch, ["restore"], b"")
+    assert out.returncode == 0, out.stderr
+    printed = json.loads(out.stdout.decode("utf-8"))
+    assert [t["term_id"] for t in printed] == [info["term_id"]]
+    assert printed[0]["restored_at"] and printed[0]["cwd"] == scratch
