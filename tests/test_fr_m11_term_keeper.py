@@ -420,6 +420,86 @@ def test_fr_m11_attach_frames_refuses_a_socket_folder_open_to_others(term_home, 
     assert b"other users" in out.stderr
 
 
+def _raw_frames_until_exit(client, timeout=20.0):
+    """Every frame after ATTACHED as ``(length, kind, payload)``, read off the socket without
+    the client's own length check, up to EXIT."""
+    import struct
+    deadline = time.monotonic() + timeout
+    data = client.buf
+    client.sock.settimeout(1.0)
+    out = []
+    while time.monotonic() < deadline:
+        while len(data) >= 4:
+            (length,) = struct.unpack(">I", data[:4])
+            if len(data) < 4 + length:
+                break
+            kind, payload = data[4], data[5:4 + length]
+            data = data[4 + length:]
+            out.append((length, kind, payload))
+            if kind == _term.EXIT:
+                return out
+        try:
+            more = client.sock.recv(1 << 20)
+        except OSError:
+            continue
+        if not more:
+            break
+        data += more
+    raise AssertionError("no EXIT after %d frames" % len(out))
+
+
+def test_fr_m11_attach_after_more_than_a_frame_of_output_gets_the_ring_in_frames(term_home, scratch):
+    import struct
+    script = "head -c 1500000 /dev/zero | tr '\\0' a; echo; echo END; exit 0"
+    info = _term.new(_sh(scratch, script), cwd=scratch, kind="command")
+    tid = info["term_id"]
+    deadline = time.monotonic() + 20
+    found = []
+    while time.monotonic() < deadline:
+        found = [t for t in _term.list_terms() if t["term_id"] == tid]
+        if found and found[0]["state"] == "exited":
+            break
+        time.sleep(0.2)
+    assert found and found[0]["state"] == "exited"
+    live = found[0]["live_offset"]
+    assert live > _term.MAX_FRAME
+
+    # Without from_offset: SNAPSHOT {offset, size} and the first bytes, then OUTPUT frames.
+    c = _term.Client(info["control"])
+    frames = _raw_frames_until_exit(c)
+    c.close()
+    assert all(length <= _term.MAX_FRAME for length, _, _ in frames)
+    assert frames[0][1] == _term.SNAPSHOT
+    payload = frames[0][2]
+    (n,) = struct.unpack(">I", payload[:4])
+    head = json.loads(payload[4:4 + n].decode("utf-8"))
+    assert head["offset"] == live
+    ring = payload[4 + n:]
+    pos = live - head["size"] + len(ring)
+    for _, kind, body in frames[1:-1]:
+        assert kind == _term.OUTPUT
+        (offset,) = struct.unpack(">Q", body[:8])
+        assert offset == pos
+        ring += body[8:]
+        pos += len(body) - 8
+    assert len(ring) == head["size"] and pos == live
+    assert ring.rstrip().endswith(b"END") and ring.count(b"a") >= 1500000
+
+    # With from_offset: the replay comes as OUTPUT frames with contiguous offsets.
+    c = _term.Client(info["control"], from_offset=100, epoch=c.attached["epoch"])
+    frames = _raw_frames_until_exit(c)
+    c.close()
+    assert all(length <= _term.MAX_FRAME for length, _, _ in frames)
+    pos, replay = 100, b""
+    for _, kind, body in frames[:-1]:
+        assert kind == _term.OUTPUT
+        (offset,) = struct.unpack(">Q", body[:8])
+        assert offset == pos
+        replay += body[8:]
+        pos += len(body) - 8
+    assert pos == live and replay == ring[100 - (live - len(ring)):]
+
+
 # ---------------------------------------------------------------- FR-M12: edge cases and the CLI
 
 def _keepers_of(term_id):
