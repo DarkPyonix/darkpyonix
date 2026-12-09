@@ -460,7 +460,7 @@ INTENT D6, PROTOCOL §3.7. 사용자 결정: "스트림만 넘김". 매니저는
 
 ### FR-M10 에디터 제어 API — `Done` (INTENT D27, 리더 결정 2026-11-25, #162, #165, #168, CI run 45561769528, OSE 1.139.1 라이브 점검 2026-11-25)
 
-> **`vsc`는 `Agreed`(#172, 리더 결정 2026-12-03):** `vsc`의 확장 설치, 프리셋 확장(`darkpyonix.presets`), VSIX 설치는 아래 "`vsc`의 확장 CLI"대로 #173에서 고치고, CI가 실제 `code serve-web`으로 점검한 뒤 `Done`이 됩니다. 2026-11-25의 `Done`은 OSE만 실측했고, `vsc`는 `code serve-web --install-extension`을 불러 실제로는 설치되지 않았습니다(2026-12-03 실측). VSIX 받기(`PUT /api/editor/vsix/{sha256}`, 확장의 `vsix`)도 #173에서 구현합니다. 나머지(`ose`, `script`)는 `Done`입니다.
+> **`vsc`도 `Done`(#172, #173):** `vsc`의 확장 설치, 프리셋 확장(`darkpyonix.presets`), VSIX 설치는 아래 "`vsc`의 확장 CLI"대로 #173에서 고쳤고, CI run 47454444225의 Editor VSC test가 실제 `code serve-web`(VS Code 커밋 `fd90a6de`)으로 확인했습니다: `PUT /api/editor/vsix/{sha256}` 201, `PUT presets` 200, 받아 둔 서버의 `--list-extensions`에 `darkpyonix.presets@1.0.0`, `darkpyonix.vscode-darkpyonix-theme@0.0.2`, `redhat.vscode-yaml@2.0.0`. 2026-11-25의 `Done`은 OSE만 실측했고, 그때 `vsc`는 `code serve-web --install-extension`을 불러 실제로는 설치되지 않았습니다(2026-12-03 실측).
 마스터 토큰으로만 인증합니다(FR-M9와 같은 이유). 공유 토큰은 `403`입니다. `docs/api/manager.openapi.yaml`에 구현과 같은 변경으로 더합니다(NFR-M3).
 - `GET /api/editor` → `{runtimes: [{runtime, version, commit, state, path, reason?}], default_runtime, autostart}`. `state`는 `running`, `starting`, `stopped`, `failed`. `path`는 `/ide/<런타임>/`. 설치된 것이 없으면 빈 목록입니다. 소켓 경로는 알려 주지 않습니다.
 - `POST /api/editor/{runtime}/launch` → `{ticket, path, commit, version}`. 멱등하게 에디터 서버를 켜고 소켓이 답할 때까지(최대 30초) 기다린 뒤 새 실행 표를 냅니다. 설치되지 않았으면 `409`와 이유, 30초 안에 답하지 않으면 `503`.
