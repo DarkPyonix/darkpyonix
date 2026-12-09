@@ -114,6 +114,83 @@ def test_fr_m11_windows_kill_ends_the_job(term_home, scratch):
     assert not os.path.exists(_term.restore_path(info["term_id"]))
 
 
+def _kill_on_close_job():
+    """A job object that ends its processes when its last handle closes and lets them start
+    children outside it, as the job of a service manager or a supervisor does."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Basic(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD)]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_uint64 * 6),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    job = k32.CreateJobObjectW(None, None)
+    assert job, ctypes.get_last_error()
+    info = Extended()
+    # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK
+    info.BasicLimitInformation.LimitFlags = 0x2000 | 0x800
+    # 9: JobObjectExtendedLimitInformation
+    assert k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)), ctypes.get_last_error()
+
+    def assign(pid):
+        # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+        process = k32.OpenProcess(0x0100 | 0x0001, False, pid)
+        assert process, ctypes.get_last_error()
+        try:
+            assert k32.AssignProcessToJobObject(job, process), ctypes.get_last_error()
+        finally:
+            k32.CloseHandle(process)
+
+    return assign, lambda: k32.CloseHandle(job)
+
+
+def test_fr_m11_windows_keeper_outlives_its_callers_job(term_home, scratch):
+    # Criterion (3) on Windows: the process that starts the keeper (a manager, under its
+    # service's job) is ended with its job; the keeper and its shell stay and reattach.
+    import json
+    from conftest import SRC_ROOT
+    env = dict(os.environ, PYTHONPATH=SRC_ROOT)
+    caller = subprocess.Popen(
+        [sys.executable, "-c",
+         "import json, sys; from darkpyonix import _term; sys.stdin.readline(); "
+         "print(json.dumps(_term.new([%r], cwd=%r)), flush=True); sys.stdin.readline()" % (CMD, scratch)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, cwd=scratch)
+    assign, close_job = _kill_on_close_job()
+    try:
+        # In the job before it starts the keeper: the caller waits for this line.
+        assign(caller.pid)
+        caller.stdin.write(b"go\n")
+        caller.stdin.flush()
+        info = json.loads(caller.stdout.readline())
+    finally:
+        close_job()
+    caller.wait(timeout=15)  # it would wait for a second line forever: its job ended it
+    time.sleep(1.0)
+    found = _state(info["term_id"], "running")
+    assert found["pid"] == info["pid"]
+    c = _term.Client(info["control"])
+    c.input(b"echo out^lived-7\r\n")
+    _read_until(c, b"outlived-7")
+    c.close()
+
+
 def test_fr_m11_windows_code_cli_pipe_relays_to_the_current_editor_server(term_home, scratch):
     from darkpyonix import _home, _winpipe
     # Wide enough that the pipe name is never wrapped by the console.
