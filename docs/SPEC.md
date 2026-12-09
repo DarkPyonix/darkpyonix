@@ -499,6 +499,13 @@ INTENT D6, PROTOCOL §3.7. 사용자 결정: "스트림만 넘김". 매니저는
 - 수용 기준: 모든 키퍼와 매니저를 `SIGKILL`하고 전용 매니저(`darkpyonix manager --dedicated`, FR-M7 서비스가 띄우는 것)를 다시 띄우면 같은 `term_id`의 셸이 같은 `cwd`에서 `restored_at`과 함께 보이고, 에이전트 터미널은 그 재개 ID로 다시 뜨며, `command` 터미널은 다시 뜨지 않습니다. 복원 파일에 환경 변수가 없고, 복원된 셸에는 `DARKPYONIX_MANAGER_TOKEN`이 없습니다. 임시(전용이 아닌) 매니저는 복원하지 않습니다. macOS와 Linux 실제 재부팅은 손으로 확인해 적습니다.
 - 테스트(`tests/test_fr_m11_term_keeper.py`, POSIX 전용, macOS 로컬과 CI 통과; Windows는 `tests/test_fr_m11_term_keeper_windows.py`의 `test_fr_m12_windows_shell_comes_back_after_a_reboot`): `test_fr_m12_a_shell_the_user_exits_is_not_restored`, `test_fr_m12_shell_terminals_come_back_with_their_id_and_cwd`, `test_fr_m12_agent_terminal_is_relaunched_with_its_resume_id`, `test_fr_m12_command_terminals_are_not_rerun`, `test_fr_m12_restore_file_holds_no_environment`, `test_fr_m12_codex_and_gemini_terminals_resume_with_their_ids`, `test_fr_m12_restore_twice_starts_one_keeper_per_term`, `test_fr_m12_two_restores_at_once_start_one_keeper`, `test_fr_m12_broken_restore_file_is_skipped_and_kept`, `test_fr_m12_missing_agent_cli_falls_back_to_a_login_shell`, `test_fr_m12_restored_terminal_drops_its_state_when_the_user_exits`, `test_fr_m12_term_restore_cli_prints_the_restored_announces`. Rust(`darkpyonix/manager/crates/darkpyonix/tests/term_cli.rs`, Unix 전용, CI에서 Linux와 macOS 통과): `test_fr_m12_dedicated_manager_restores_terminals_at_start`, `test_fr_m12_restored_shell_has_no_manager_token`, `test_fr_m12_ephemeral_manager_does_not_restore`. CI 실행: 47454444225(#187 헤드 `a29115c`)에서 Python(Linux 3.8·3.10·3.12·3.13·3.14, macOS 3.13, Windows 3.8·3.13)과 Rust 매니저(Linux) 통과, CI 실행 48210527991(#192)에서 Rust 터미널 테스트(macOS) 통과. 남은 것: macOS와 Linux 실제 재부팅 기록.
 
+### FR-M13 코어는 원격 전송을 모름 — `Done` (로컬 통과 2026-12-05, INTENT D29, 사용자 결정 2026-12-05, #131)
+다른 기기의 CLI·IDE·에이전트는 Ember를 거쳐서만 전용 매니저에 닿습니다. 그 기기의 ember node가 매니저 포트를 Ember의 전송 위로 냅니다(Ember의 일, Ember 저장소에서 다룸).
+- **듣는 곳.** 매니저는 지금처럼 자기 루프백 주소와 포트에서 HTTP로 듣습니다(FR-M1). 원격 전송, 홀펀칭, 중계, 기기 신원을 매니저가 하지 않습니다.
+- **의존 없음.** 매니저 워크스페이스(`darkpyonix/manager/`의 `Cargo.toml`과 `Cargo.lock`)에 이름이 `letify`로 시작하거나 `pkarr`인 크레이트가 없습니다. 파이썬 패키지는 표준 라이브러리만 쓰므로(NFR-K2) 따로 막힙니다.
+- 수용 기준: (1) 매니저 워크스페이스의 모든 `Cargo.toml`의 의존 표와 `Cargo.lock`의 패키지 목록에 `letify*`·`pkarr`가 없습니다. (2) 매니저의 듣는 주소는 FR-M1 그대로입니다.
+- 테스트(`tests/test_fr_m13_no_transport_dependency.py`, 빌드 없이 실행): `test_fr_m13_manager_workspace_has_no_letify_or_pkarr_dependency`, `test_fr_m13_the_check_sees_a_forbidden_dependency`.
+
 ## 8. CLI (C)
 - 연결 하나의 첫 요청만 넘길 수 있다. 같은 연결을 재사용(keep-alive)한 두 번째 이후의 스트림 요청은 넘기지 않고 매니저가 중계하므로 매니저와 함께 끝난다. 스트림을 구독하는 클라이언트는 새 연결을 써야 한다.
 
