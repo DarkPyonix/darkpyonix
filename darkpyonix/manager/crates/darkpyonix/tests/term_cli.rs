@@ -102,6 +102,18 @@ fn fr_m11_term_new_prints_the_announce_and_list_shows_it() {
 }
 
 #[test]
+fn test_fr_m11_term_list_json_reaches_the_front_end() {
+    let home = scratch_home("term-list-json");
+    let cwd = home.to_string_lossy().into_owned();
+    let k = new(&home, &["--cwd", &cwd, "--", "/bin/sh"]);
+    wait_for(&home, k.id(), "listed", |t| t.is_some());
+    let out = term(&home, &["list", "--json"]);
+    assert!(out.status.success(), "term list --json: {}", String::from_utf8_lossy(&out.stderr));
+    let terms: Value = serde_json::from_str(&stdout(&out)).expect("term list --json prints JSON");
+    assert!(terms.as_array().unwrap().iter().any(|t| t["term_id"] == k.id()), "{terms}");
+}
+
+#[test]
 fn fr_m11_exited_terminal_keeps_code_until_rm() {
     let home = scratch_home("term-exited-rm");
     let cwd = home.to_string_lossy().into_owned();
