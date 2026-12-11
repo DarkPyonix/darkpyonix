@@ -354,4 +354,12 @@ mod tests {
         assert!(parse(&["run", "a.py", "--param", "x"]).is_err());
         assert_eq!(parse(&["bogus"]).unwrap_err().exit_code(), 2);
     }
+
+    #[test]
+    fn test_fr_m11_term_list_json_reaches_the_front_end() {
+        let cli = parse(&["term", "list", "--json"]).unwrap();
+        assert!(!cli.json, "--json after `term list` belongs to the front end, not the global flag");
+        let Command::Term(t) = cli.command else { panic!("not term") };
+        assert_eq!(t.args, ["list", "--json"]);
+    }
 }

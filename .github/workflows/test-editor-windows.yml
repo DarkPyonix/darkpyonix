@@ -14,8 +14,8 @@ permissions:
 
 env:
   # The dpx-ose windows-x64 build of Ember em-train-25 (until an ose-v release exists).
-  OSE_RUN: "45547623834"
-  OSE_ARTIFACT: dpx-ose-windows-x64
+  OSE_TAG: ose-v1.139.1
+  OSE_ASSET: dpx-ose-1.139.1-windows-x64.tar.gz
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -68,7 +68,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $rel = "$env:RUNNER_TEMP\rel"
-          gh run download $env:OSE_RUN -R DarkPyonix/darkpyonix-ember -n $env:OSE_ARTIFACT -D "$rel\dl"
+          gh release download $env:OSE_TAG -R DarkPyonix/darkpyonix-ember -p $env:OSE_ASSET -D "$rel\dl"
           $tgz = Get-ChildItem "$rel\dl\*.tar.gz" | Select-Object -First 1
           New-Item -ItemType Directory "$rel\ose-v1.139.1" | Out-Null
           Copy-Item $tgz.FullName "$rel\ose-v1.139.1\"
