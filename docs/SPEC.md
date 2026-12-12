@@ -174,12 +174,12 @@ matplotlib이 설치된 인터프리터에서는 커널이 `plt.show()`와 셀 �
 
 ## 4. 실행 기록 (R)
 
-### FR-R1 자동 기록 — `Agreed` (커널 세션당 기록 하나, 오너 결정 2026-12-12, INTENT D8, #196)
+### FR-R1 자동 기록 — `Done` (커널 세션당 기록 하나, 오너 결정 2026-12-12, INTENT D8, #196; 로컬 파이썬 710건 통과, CI 실행 48963632358 19개 잡 통과)
 모든 실행은 `<파일 폴더>/__runs__/<파일 이름>/<session_id>.ipynb`에 nbformat 4.5 노트북으로 기록됩니다. 기록은 커널 세션마다 하나입니다. 세션은 커널이 뜨거나 재시작할 때 시작하고, 기록 파일은 그 세션의 첫 실행이 시작될 때 만들어집니다(실행이 없는 세션은 파일을 남기지 않습니다). `session_id`는 그 첫 실행의 `run_id`와 같습니다. `run_id`는 `YYYYMMDD-HHMMSS-<4 hex>`(UTC)입니다.
 - 같은 세션의 다음 실행은 같은 파일에 들어갑니다. 셀은 파일 셀 번호(`index`) 순으로 한 번씩만 나오고, 같은 셀을 다시 실행하면 주피터처럼 그 셀의 출력을 새 실행의 출력으로 바꾸고 `execution_count`를 올립니다. `execution_count`는 세션 안에서 셀을 실행할 때마다 1씩 오릅니다.
 - 노트북 `metadata.darkpyonix`에는 세션 필드 `session_id`, `session_started_at`, `kernel_id`, `file`, `python`, `host`, `runs`와, 그 세션에서 가장 최근에 시작한 실행의 필드 `run_id`, `file_sha256`, `mode`, `cells`, `params`, `status`, `started_at`, `ended_at`, `started_by`, `interrupted_by`가 들어갑니다. `runs`는 세션의 실행 요약(`RunSummary`와 같은 필드) 목록이고 최신순입니다.
 - 셀마다 `metadata.darkpyonix`에 `index`, `type`, `title`, `source_sha256`, `status`, `started_at`, `ended_at`, 그리고 그 출력을 낸 실행의 `run_id`가 들어갑니다.
-- 실행 하나를 가리키는 읽기(`__runs__[run_id]`, `latest`, `current`, `GET /kernels/{id}/runs/{run_ref}`)는 그 실행이 든 세션 기록을 돌려주되, 실행 필드만 그 실행의 값으로 바꿉니다. 그래서 가장 최근에 시작한 실행을 읽으면 파일 내용과 같습니다.
+- 실행 하나를 가리키는 읽기(`__runs__[run_id]`, `latest`, `current`, `GET /kernels/{id}/runs/{run_ref}`)는 그 실행이 든 세션 기록을 돌려주되, 실행 필드(`run_id`, `mode`, `cells`, `params`, `status`, `started_at`, `ended_at`, `started_by`, `interrupted_by`)만 그 실행의 값으로 바꿉니다. `file_sha256`은 가장 최근 실행의 값이고, 셀마다의 `source_sha256`이 그 셀을 실행한 소스입니다. 그래서 가장 최근에 시작한 실행을 읽으면 파일 내용과 같습니다.
 - 옛 기록(실행마다 파일 하나, `session_id` 없음)은 읽을 때 한 번 세션 기록으로 옮겨 씁니다. `session_id`는 그 `run_id`, `runs`는 그 실행 하나, 셀의 `run_id`는 그 실행입니다. 이 옮김은 2027-06-30에 지웁니다.
 - 수용 기준:
   - 한 커널 세션에서 셀을 하나씩 세 번 실행하면 기록 파일은 하나이고, `runs`에 실행 세 개가 최신순으로 있습니다.
