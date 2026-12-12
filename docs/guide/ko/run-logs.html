@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>실행 기록 &middot; darkpyonix 가이드</title>
-<meta name="description" content="DarkPyonix의 모든 실행은 파일 옆 __runs__/<파일>/<run_id>.ipynb에 기록됩니다. 커널 안의 __runs__ 변수는 그 기록을 속성 접근이 되는 dict로 읽습니다.">
+<meta name="description" content="DarkPyonix의 모든 실행은 파일 옆 __runs__/<파일>/<session_id>.ipynb에 커널 세션마다 하나씩 기록됩니다. 커널 안의 __runs__ 변수는 그 기록을 속성 접근이 되는 dict로 읽습니다.">
 <link rel="canonical" href="https://darkpyonix.dev/darkpyonix/ko/run-logs.html">
 <link rel="alternate" hreflang="ko" href="run-logs.html">
 <link rel="alternate" hreflang="en" href="../en/run-logs.html">
@@ -53,8 +53,8 @@
 
   <main id="main">
     <p class="eyebrow">실행 기록</p>
-    <h1>모든 실행은 노트북 하나를 남깁니다</h1>
-    <p class="lede">출력을 로그 파일로 돌릴 필요가 없습니다. 커널이 실행마다 소스 파일 옆에 nbformat 4 노트북을, 실행하는 동안 계속 씁니다.</p>
+    <h1>커널 세션마다 노트북 하나가 남습니다</h1>
+    <p class="lede">출력을 로그 파일로 돌릴 필요가 없습니다. 커널이 세션마다 소스 파일 옆에 nbformat 4 노트북 하나를 두고, 실행하는 동안 계속 씁니다. 셀을 하나씩 실행해도 기록은 하나입니다.</p>
 
     <h2 id="folder"><code>__runs__</code> 폴더</h2>
     <figure class="codeblock" data-copy="복사" data-copied="복사됨">
@@ -69,10 +69,12 @@
     </figure>
 
     <ul>
-      <li>실행 하나는 요청 하나입니다. 파일 전체든 셀 몇 개든 같습니다.</li>
-      <li><code>run_id</code>는 UTC 기준 <code>YYYYMMDD-HHMMSS-&lt;4 hex&gt;</code>라서 이름순이 시간순입니다.</li>
-      <li><code>index.json</code>은 실행 목록을 최신순으로 ID, 상태, 시작, 끝, 모드와 함께 담습니다. 깨지면 다시 만듭니다.</li>
-      <li><code>.ipynb</code>는 어떤 Jupyter 뷰어로도 열립니다. 노트북의 <code>metadata.darkpyonix</code>에는 run id, 커널 ID, 파일 해시, 모드, 파라미터, 상태, 시각, 인터프리터, 호스트가 들어 있습니다.</li>
+      <li>기록 파일 하나는 커널 세션 하나입니다. 세션은 커널이 뜨거나 재시작할 때 시작하고, 그 세션의 실행은 모두 같은 파일에 들어갑니다.</li>
+      <li>같은 셀을 다시 실행하면 Jupyter처럼 그 셀의 출력이 바뀌고 실행 번호가 오릅니다.</li>
+      <li>실행 하나는 요청 하나입니다. 파일 전체든 셀 몇 개든 같습니다. 기록의 <code>runs</code>에 세션의 실행이 최신순으로 남습니다.</li>
+      <li>파일 이름 <code>session_id</code>는 세션 첫 실행의 <code>run_id</code>입니다. <code>run_id</code>는 UTC 기준 <code>YYYYMMDD-HHMMSS-&lt;4 hex&gt;</code>라서 이름순이 시간순입니다.</li>
+      <li><code>index.json</code>은 실행 목록을 최신순으로 ID, 세션, 상태, 시작, 끝, 모드와 함께 담습니다. 깨지면 다시 만듭니다.</li>
+      <li><code>.ipynb</code>는 어떤 Jupyter 뷰어로도 열립니다. 노트북의 <code>metadata.darkpyonix</code>에는 세션 ID, 실행 목록, 가장 최근 실행의 run id, 커널 ID, 파일 해시, 모드, 파라미터, 상태, 시각, 인터프리터, 호스트가 들어 있습니다.</li>
     </ul>
 
     <h2 id="written">기록 방식</h2>
@@ -80,7 +82,7 @@
       파일은 유효한 JSON이고, 죽기 약 1초 전까지의 출력이 들어 있습니다. 상태는 <code>running</code>으로 남고, 그
       파일의 다음 커널이 <code>crashed</code>로 바꿉니다.</p>
     <p>상태 값은 <code>running</code>, <code>ok</code>, <code>error</code>, <code>interrupted</code>,
-      <code>crashed</code>입니다. 셀 하나의 스트림 출력이 16 MiB(<code>DARKPYONIX_RUN_OUTPUT_LIMIT</code>)를 넘으면 나머지는 노트북 옆 <code>&lt;run_id&gt;.cell&lt;index&gt;.log</code>에 씁니다. 노트북이 열 수 있는 크기로 남게 하기 위해서입니다. 실시간 이벤트에는 제한이 없습니다.</p>
+      <code>crashed</code>입니다. 셀 하나의 스트림 출력이 16 MiB(<code>DARKPYONIX_RUN_OUTPUT_LIMIT</code>)를 넘으면 나머지는 노트북 옆 <code>&lt;session_id&gt;.cell&lt;index&gt;.log</code>에 씁니다. 노트북이 열 수 있는 크기로 남게 하기 위해서입니다. 실시간 이벤트에는 제한이 없습니다.</p>
 
     <h2 id="cells">기록과 셀 맵핑</h2>
     <p>기록 안의 셀마다 번호, 타입, 제목, 상태, 시각, 그리고 셀 본문의 해시 <code>source_sha256</code>이 있습니다.
@@ -97,7 +99,7 @@ run.run_id, run.status, run.params    <span class="c"># '20261003-150102-77c2', 
 run.cells[0].text                     <span class="c"># 기록된 첫 셀의 표준 출력</span>
 run.cell(<span class="s">"Train"</span>).result             <span class="c"># 그 셀 마지막 식의 repr</span>
 __runs__.list(limit=<span class="n">5</span>)                 <span class="c"># 최신순 요약</span>
-__runs__.current.path                 <span class="c"># 지금 쓰고 있는 .ipynb 경로</span></code></pre>
+__runs__.current.path                 <span class="c"># 지금 세션이 쓰고 있는 .ipynb 경로</span></code></pre>
     </figure>
 
     <p>실행과 셀은 속성 접근이 되는 <code>dict</code> 하위 클래스입니다. 속성은 먼저 dict 키에서, 없으면

@@ -35,6 +35,7 @@ def _records(nb: Dict[str, Any]) -> List[Dict[str, Any]]:
             "index": dp["index"], "id": dp.get("id"), "source_sha256": dp.get("source_sha256"),
             "status": dp.get("status"), "execution_count": cell.get("execution_count"),
             "outputs": cell.get("outputs") or [], "ended_at": dp.get("ended_at"),
+            "run_id": dp.get("run_id"),
         })
     return out
 
@@ -84,16 +85,20 @@ def build_document(path: str, kernel_id: Optional[str] = None,
     cells = list(doc.cells)
     mapped = {}   # type: Dict[int, Dict[str, Any]]
     pending = list(range(len(cells)))
+    seen = set()  # type: set
     for summary in summaries:
         if not pending:
             break
+        if summary.get("session_id") in seen:
+            continue      # one record per session (FR-R1): already mapped
+        seen.add(summary.get("session_id"))
         try:
             nb = store.get(summary["run_id"])
         except Exception:
             continue
         found = _map_run(cells, pending, _records(nb))
         for pos, rec in found.items():
-            rec["run_id"] = summary["run_id"]
+            rec["run_id"] = rec.get("run_id") or summary["run_id"]
             mapped[pos] = rec
         pending = [p for p in pending if p not in found]
 
