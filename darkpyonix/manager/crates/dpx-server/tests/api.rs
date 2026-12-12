@@ -238,7 +238,8 @@ async fn test_fr_m1_runs_namespace_document_restart_shutdown() {
     let sum = a.get(&format!("{base}/runs/{run_id}?format=summary")).await;
     assert_eq!(sum.body["status"], "ok");
     assert_eq!(sum.body["duration"], 2.0);
-    assert!(sum.body["path"].as_str().unwrap().ends_with(&format!("__runs__/train.py/{run_id}.ipynb")));
+    assert_eq!(sum.body["session_id"], common::FAKE_SESSION_ID);
+    assert!(sum.body["path"].as_str().unwrap().ends_with(&format!("__runs__/train.py/{}.ipynb", common::FAKE_SESSION_ID)));
     a.get(&format!("{base}/runs/current")).await.error(404, "not_found");
     a.get(&format!("{base}/runs/20990101-000000-0000")).await.error(404, "not_found");
     a.get(&format!("{base}/runs/nope")).await.error(404, "not_found");
