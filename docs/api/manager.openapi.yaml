@@ -24,7 +24,7 @@ info:
     `DELETE /kernels/{kernel_id}?force=true` kills a process.
 
 
-    **Runs.** Every run is recorded beside the file in its kernel session's record
+    **Runs.** Every run is recorded beside the file in its kernel session''s record
 
     `__runs__/<file name>/<session_id>.ipynb` (nbformat 4): one record per kernel session, where a
 
