@@ -265,7 +265,7 @@ sequenceDiagram
 
   C->>A: POST /notebooks {title, visibility}
   A-->>C: 201 {notebook_id: n_…}
-  C->>A: POST /notebooks/n_…/versions (source=train.py, run=<run_id>.ipynb)
+  C->>A: POST /notebooks/n_…/versions (source=train.py, run=<session_id>.ipynb)
   A->>R2: 본문 쓰기
   A-->>C: 201 {version: 1}
   V->>A: GET /notebooks/n_… , …/versions/latest/source, …/run

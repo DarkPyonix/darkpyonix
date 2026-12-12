@@ -15,7 +15,7 @@ DarkPyonix 커널 스택의 요구사항과 수용 기준입니다. 근거는 [I
 | 커널 | 노트북 파일 하나에 묶인 실행 프로세스 |
 | 커널 ID | 정규화 경로에서 만든 식별자 `k_<20 hex>`(PROTOCOL §2.6) |
 | 실행(run) | 실행 요청 하나. 파일 전체 또는 셀 몇 개 |
-| 실행 기록 | 실행 하나를 담은 nbformat 4 노트북 파일(`__runs__/…/<run_id>.ipynb`) |
+| 실행 기록 | 커널 세션 하나의 실행을 모두 담은 nbformat 4 노트북 파일(`__runs__/…/<session_id>.ipynb`) |
 | 매니저 | 커널을 발견·실행하고 HTTP API를 내는 프로세스. 임시/전용 모드 |
 | 런타임 홈 | `DARKPYONIX_HOME`, 기본 `~/.darkpyonix` |
 | 호스팅 노트북 | 허브(`api.darkpyonix.dev`)에 보관한 노트북. 판(version)의 묶음이고, 판은 노트북 파일 하나와 선택적인 실행 기록 하나입니다(FR-H14) |
@@ -174,15 +174,25 @@ matplotlib이 설치된 인터프리터에서는 커널이 `plt.show()`와 셀 �
 
 ## 4. 실행 기록 (R)
 
-### FR-R1 자동 기록 — `Done`
-모든 실행은 `<파일 폴더>/__runs__/<파일 이름>/<run_id>.ipynb`에 nbformat 4.5 노트북으로 기록됩니다. `run_id`는 `YYYYMMDD-HHMMSS-<4 hex>`(UTC)입니다. 노트북 `metadata.darkpyonix`에는 `run_id`, `kernel_id`, `file`, `file_sha256`, `mode`, `params`, `status`, `started_at`, `ended_at`, `python`, `host`가 들어갑니다. 셀마다 `metadata.darkpyonix`에 `index`, `type`, `title`, `source_sha256`, `status`, `started_at`, `ended_at`이 들어갑니다.
-- 수용 기준: 실행 기록이 `nbformat.validate`를 통과합니다(테스트 환경에 nbformat이 있을 때). 표준 라이브러리 `json`으로 읽은 구조가 위 필드를 모두 가집니다.
-- 구현 메모: 4 hex 접미사는 무작위라 한 초에 30번 실행하면 약 1% 확률로 `run_id`가 겹쳐 기록 하나가 덮어써집니다(#57). 한 프로세스 안에서는 같은 초에 이미 쓴 접미사를 건너뛰어 `run_id`가 겹치지 않게 합니다.
-- 테스트: `test_fr_r1_run_ids_are_unique_within_a_second`, `test_fr_r1_run_log_is_valid_nbformat`, `test_fr_r1_index_lists_runs_newest_first_and_is_rebuilt_when_corrupt`
+### FR-R1 자동 기록 — `Agreed` (커널 세션당 기록 하나, 오너 결정 2026-12-12, INTENT D8, #196)
+모든 실행은 `<파일 폴더>/__runs__/<파일 이름>/<session_id>.ipynb`에 nbformat 4.5 노트북으로 기록됩니다. 기록은 커널 세션마다 하나입니다. 세션은 커널이 뜨거나 재시작할 때 시작하고, 기록 파일은 그 세션의 첫 실행이 시작될 때 만들어집니다(실행이 없는 세션은 파일을 남기지 않습니다). `session_id`는 그 첫 실행의 `run_id`와 같습니다. `run_id`는 `YYYYMMDD-HHMMSS-<4 hex>`(UTC)입니다.
+- 같은 세션의 다음 실행은 같은 파일에 들어갑니다. 셀은 파일 셀 번호(`index`) 순으로 한 번씩만 나오고, 같은 셀을 다시 실행하면 주피터처럼 그 셀의 출력을 새 실행의 출력으로 바꾸고 `execution_count`를 올립니다. `execution_count`는 세션 안에서 셀을 실행할 때마다 1씩 오릅니다.
+- 노트북 `metadata.darkpyonix`에는 세션 필드 `session_id`, `session_started_at`, `kernel_id`, `file`, `python`, `host`, `runs`와, 그 세션에서 가장 최근에 시작한 실행의 필드 `run_id`, `file_sha256`, `mode`, `cells`, `params`, `status`, `started_at`, `ended_at`, `started_by`, `interrupted_by`가 들어갑니다. `runs`는 세션의 실행 요약(`RunSummary`와 같은 필드) 목록이고 최신순입니다.
+- 셀마다 `metadata.darkpyonix`에 `index`, `type`, `title`, `source_sha256`, `status`, `started_at`, `ended_at`, 그리고 그 출력을 낸 실행의 `run_id`가 들어갑니다.
+- 실행 하나를 가리키는 읽기(`__runs__[run_id]`, `latest`, `current`, `GET /kernels/{id}/runs/{run_ref}`)는 그 실행이 든 세션 기록을 돌려주되, 실행 필드만 그 실행의 값으로 바꿉니다. 그래서 가장 최근에 시작한 실행을 읽으면 파일 내용과 같습니다.
+- 옛 기록(실행마다 파일 하나, `session_id` 없음)은 읽을 때 한 번 세션 기록으로 옮겨 씁니다. `session_id`는 그 `run_id`, `runs`는 그 실행 하나, 셀의 `run_id`는 그 실행입니다. 이 옮김은 2027-06-30에 지웁니다.
+- 수용 기준:
+  - 한 커널 세션에서 셀을 하나씩 세 번 실행하면 기록 파일은 하나이고, `runs`에 실행 세 개가 최신순으로 있습니다.
+  - 같은 셀을 두 번 실행하면 그 셀은 기록에 한 번만 있고, 출력은 두 번째 실행의 것이며 `execution_count`가 올라 있습니다.
+  - 재시작한 뒤의 실행은 새 기록 파일에 들어갑니다.
+  - 실행 기록이 `nbformat.validate`를 통과합니다(테스트 환경에 nbformat이 있을 때). 표준 라이브러리 `json`으로 읽은 구조가 위 필드를 모두 가집니다.
+  - 옛 실행별 기록 파일이 있는 폴더를 열면 그 파일이 세션 기록 모양으로 바뀌고, 목록과 읽기가 그대로 됩니다.
+- 구현 메모: 4 hex 접미사는 무작위라 한 초에 30번 실행하면 약 1% 확률로 `run_id`가 겹칩니다(#57). 한 프로세스 안에서는 같은 초에 이미 쓴 접미사를 건너뛰어 `run_id`가 겹치지 않게 합니다.
+- 테스트: `test_fr_r1_run_ids_are_unique_within_a_second`, `test_fr_r1_run_log_is_valid_nbformat`, `test_fr_r1_index_lists_runs_newest_first_and_is_rebuilt_when_corrupt`, `test_fr_r1_cell_runs_in_one_session_share_one_record`, `test_fr_r1_rerun_replaces_the_cell_and_raises_execution_count`, `test_fr_r1_restart_starts_a_new_record`, `test_fr_r1_per_run_records_are_migrated_on_read`
 
 ### FR-R2 실행 중 저장 — `Done`
-커널은 실행 중에도 기록을 최대 1초 간격으로 원자적으로(임시 파일 → `os.replace`) 다시 씁니다. `index.json`에는 최신순 실행 요약(`run_id`, `status`, `started_at`, `ended_at`, `mode`)을 둡니다.
-- 수용 기준: 실행 중에 커널을 `SIGKILL`로 죽여도 기록 파일은 유효한 JSON이고, 죽기 1초 전까지의 출력이 들어 있습니다. 상태는 `running`으로 남고, 다음 커널이 그 파일을 열면 `crashed`로 바꿉니다.
+커널은 실행 중에도 기록을 최대 1초 간격으로 원자적으로(임시 파일 → `os.replace`) 다시 씁니다. `index.json`에는 최신순 실행 요약(`run_id`, `session_id`, `status`, `started_at`, `ended_at`, `mode`)을 둡니다.
+- 수용 기준: 실행 중에 커널을 `SIGKILL`로 죽여도 기록 파일은 유효한 JSON이고, 죽기 1초 전까지의 출력이 들어 있습니다. 상태는 `running`으로 남고, 다음 커널이 그 파일을 열면 기록의 상태와 `runs`에서 끝나지 않은 실행을 `crashed`로 바꿉니다.
 - 테스트: `test_fr_r2_log_survives_kernel_kill`, `test_fr_r2_update_is_throttled`, `test_fr_r2_recover_leaves_this_processes_current_run_alone`, `test_fr_r2_slow_writes_shrink_the_interval_to_keep_the_one_second_bound`, `test_fr_r2_real_kernel_killed_mid_run_is_recovered_as_crashed`(실제 커널을 다음 다시 쓰기 직전, 즉 가장 불리한 순간에 `SIGKILL`하고, 셀이 찍은 모든 출력 중 죽기 1초 전보다 오래된 것이 기록에 다 있는지 확인한 뒤, 같은 파일로 새 커널을 띄워 기록이 `crashed`가 되는지 봅니다)
 - 구현 메모: 다시 쓰기 주기는 스냅숏 시작부터 다음 스냅숏 시작까지 0.8초(`runs.WRITE_INTERVAL`)입니다. 1초 주기로는 캡처 라우터의 폴링 지연(최대 20 ms)과 쓰기 시간이 더해져 가장 불리한 순간에 1.01–1.04초 전 출력이 빠졌습니다(2026-10-03 측정).
 - 느린 쓰기(#77): 스냅숏은 렌더링과 교체가 끝나야 보이므로, 가장 불리한 순간에 빠지는 가장 오래된 출력은 `WRITE_INTERVAL`에 직전 쓰기 소요 시간을 더한 만큼 오래됩니다. 부하가 큰 macOS 러너에서 쓰기가 0.3초 가까이 걸려 1.094초가 측정되었습니다. 그래서 다음 간격은 `min(0.8, max(0.25, 0.85 - 직전 쓰기 소요))`로 줄입니다(`runs.STALENESS_BUDGET`, `runs.MIN_WRITE_INTERVAL`). 쓰기가 빠르면 0.8초 그대로입니다. 이 경계는 실제 경과 시간이 아니라 스케줄에서 검증합니다.
@@ -193,7 +203,7 @@ matplotlib이 설치된 인터프리터에서는 커널이 `plt.show()`와 셀 �
 
 | 표현 | 값 |
 |---|---|
-| `__runs__.current` | 진행 중인 실행의 노트북 dict, 없으면 `None` |
+| `__runs__.current` | 진행 중인 실행의 기록 노트북 dict(FR-R1의 실행 하나 읽기), 없으면 `None` |
 | `__runs__.latest` | 가장 최근에 끝난 실행의 노트북 dict, 없으면 `None` |
 | `__runs__[run_id]`, `__runs__[-1]` | 해당 실행의 노트북 dict |
 | `__runs__.list(limit=20)` | 최신순 요약 목록 |
@@ -203,19 +213,19 @@ matplotlib이 설치된 인터프리터에서는 커널이 `plt.show()`와 셀 �
 
 목적은 실행 기록 `.ipynb`를 `json` import 없이 편하게 다루는 것입니다. 그래서 반환값은 dict이면서 속성 접근도 됩니다. 실행 하나(`RunLog`)와 셀 하나(`CellLog`)는 `dict`의 하위 클래스이고, 그 안의 dict와 list도 같은 방식으로 속성 접근이 됩니다.
 - 속성 이름은 먼저 dict의 키에서, 없으면 `metadata.darkpyonix`의 필드에서 찾습니다. 둘 다 없으면 `AttributeError`입니다. 그래서 `run.run_id`, `run.status`, `run.params`, `run.mode`, `run.started_at`, `run.cells`, `cell.index`, `cell.title`, `cell.status`, `cell.source`, `cell.outputs`가 됩니다.
-- `run.cells`: 기록에 남은 셀의 목록입니다(실행된 셀만, 실행 순서). `run.cells[i]`는 이 목록의 위치이고, 파일 안의 셀 번호는 `cell.index`입니다.
+- `run.cells`: 세션 기록에 남은 셀의 목록입니다(그 세션에서 실행된 셀만, 파일 셀 번호 순, 셀마다 최신 출력). `run.cells[i]`는 이 목록의 위치이고, 파일 안의 셀 번호는 `cell.index`입니다.
 - `cell.text`: 그 셀의 `stdout` 스트림 출력을 순서대로 이어 붙인 문자열(없으면 `""`). `cell.stderr`: 같은 방식의 `stderr`.
 - `cell.result`: 그 셀의 마지막 `execute_result`의 `text/plain` 문자열, 없으면 `None`.
 - `run.cell(key)`: 문자열이면 셀 ID(`metadata.darkpyonix.id`), 그다음 제목(`title`)이 같은 첫 셀, 정수면 파일 셀 번호(`index`)가 같은 첫 셀. 없으면 `KeyError`.
-- `run.path`: 그 실행 기록 `.ipynb`의 절대 경로(str). 진행 중인 실행도 기록이 쓰이는 경로입니다.
-- `run.notebook`: 원본 nbformat dict(속성 접근이 없는 순수 `dict`/`list`). `json.load`로 그 파일을 읽은 것과 같습니다.
+- `run.path`: 그 실행이 든 세션 기록 `.ipynb`의 절대 경로(str). 진행 중인 실행도 기록이 쓰이는 경로입니다.
+- `run.notebook`: 원본 nbformat dict(속성 접근이 없는 순수 `dict`/`list`). 셀과 세션 필드는 `json.load`로 그 파일을 읽은 것과 같고, 실행 필드는 그 실행의 값입니다(FR-R1).
 - `__runs__.list()`의 요약도 속성 접근이 됩니다(`s.run_id`, `s.path`).
 - `text`, `stderr`, `result`, `path`, `notebook`은 dict의 키가 아니므로 `json.dumps(run)`의 결과는 노트북 그대로입니다. 반환값을 바꿔도 기록은 바뀌지 않습니다.
 - 수용 기준(실제 커널 셀 안에서, 사용 가능한 모든 인터프리터에서, NFR-K1):
   - 두 번째 실행의 셀에서 `__runs__.latest.run_id`가 첫 번째 실행의 ID이고, `__runs__.latest.status`가 `"ok"`입니다.
   - `__runs__.latest.cells[1].text`가 첫 실행에서 기록된 둘째 셀의 표준 출력이고, `.stderr`는 표준 오류입니다. 결과 값을 남긴 셀의 `.result`는 그 `repr`이고, 결과가 없는 셀은 `None`입니다.
   - `run.cell("제목")`과 `run.cell(파일 셀 번호)`가 그 셀을 돌려주고, 없는 키는 `KeyError`입니다.
-  - `run.path`의 파일을 `json.load`한 값이 `run.notebook`과 같고, `type(run.notebook) is dict`입니다.
+  - `run.path`의 파일을 `json.load`한 값과 `run.notebook`은 셀과 세션 필드가 같고, `type(run.notebook) is dict`입니다.
   - `__runs__.current.run_id`는 지금 실행의 ID이고, `__runs__.current.path`는 그 실행의 기록 경로입니다.
   - `json.dumps(__runs__.latest)`가 성공하고, `json.loads`한 값이 `run.notebook`과 같습니다.
 - 테스트: `test_fr_r3_runs_started_in_the_same_second_keep_start_order`, `test_fr_r3_runs_magic_exposes_logs_as_json`, `test_fr_r3_runs_magic_attribute_access_in_kernel_cell`
@@ -227,7 +237,7 @@ matplotlib이 설치된 인터프리터에서는 커널이 `plt.show()`와 셀 �
 - 테스트: `test_fr_r4_document_maps_latest_outputs_and_marks_stale`, `test_fr_r4_document_without_runs`, Rust `fr_r4_document_is_built_by_the_embedded_python`(`darkpyonix/manager/crates/dpx-kernel/tests/discovery_launch.rs`)
 
 ### FR-R5 큰 출력 — `Done`
-셀 하나의 스트림 출력이 기록 안에서 `DARKPYONIX_RUN_OUTPUT_LIMIT`(기본 16 MiB)를 넘으면, 넘는 부분은 `<run_id>.cell<index>.log`에 이어 쓰고 노트북에는 그 사실을 알리는 스트림 한 줄을 남깁니다. 실시간 이벤트에는 제한이 없습니다.
+셀 하나의 스트림 출력이 기록 안에서 `DARKPYONIX_RUN_OUTPUT_LIMIT`(기본 16 MiB)를 넘으면, 넘는 부분은 `<session_id>.cell<index>.log`에 이어 쓰고(셀을 다시 실행하면 새로 씁니다) 노트북에는 그 사실을 알리는 스트림 한 줄을 남깁니다. 실시간 이벤트에는 제한이 없습니다.
 - 수용 기준: 20 MiB를 출력하는 셀의 기록 노트북이 17 MiB를 넘지 않고, 사이드카 로그와 합치면 전체 출력이 됩니다.
 - 테스트: `test_fr_r5_oversized_stream_spills_to_sidecar`
 
@@ -911,7 +921,7 @@ INTENT D15 개정의 사용자 결정(2026-10-03): "동적 기능은 서브 도�
 - **노트북.** `notebook_id`는 `n_<32 hex>`(128비트 난수)입니다. `unlisted` 링크(FR-H15)는 ID를 아는 것이 곧 권한이므로 추측할 수 없어야 합니다. 노트북은 계정 하나의 것이고 `title`(1~120자), `visibility`(FR-H15), `share_id`(FR-H17, 없으면 `null`), `latest_version`, `created_at`, `updated_at`, 만든 기기(`created_by`: 세션이면 `null`)를 가집니다.
 - **판(version).** 판은 바꿀 수 없는 스냅숏이고 노트북마다 1부터 하나씩 올라갑니다(지운 번호는 다시 쓰지 않음). 판 하나는
   - `source`(필수): 노트북 파일 하나(FORMAT의 `.py` 또는 `.pynb`) 그대로. 파일 이름은 `^[^/\\\x00]{1,128}\.(py|pynb)$`이고, 본문은 UTF-8이며 NUL이 없어야 합니다. 허브는 FORMAT §2.2의 셀 표식으로 셀 수만 세어 둡니다(검사용, 실행하지 않음).
-  - `run`(선택): 그 파일의 실행 기록 하나(`__runs__/<파일 이름>/<run_id>.ipynb`). JSON 객체이고 `nbformat`이 4, `cells`가 배열, 출력의 `output_type`이 `stream`·`display_data`·`execute_result`·`error` 중 하나여야 합니다. `run_id`(파일 이름에서)를 함께 저장합니다. 실행 기록과 소스가 맞는지는 검사하지 않습니다. 보여 줄 때 FR-R4 맵핑 규칙이 소스가 다른 셀을 `stale`로 표시합니다. FR-R5의 사이드카 로그(`.cell<n>.log`)는 올리지 않습니다.
+  - `run`(선택): 그 파일의 실행 기록 하나(`__runs__/<파일 이름>/<session_id>.ipynb`). JSON 객체이고 `nbformat`이 4, `cells`가 배열, 출력의 `output_type`이 `stream`·`display_data`·`execute_result`·`error` 중 하나여야 합니다. 파일 이름의 ID(세션 기록의 `session_id`)를 `run_id` 필드로 함께 저장합니다. 실행 기록과 소스가 맞는지는 검사하지 않습니다. 보여 줄 때 FR-R4 맵핑 규칙이 소스가 다른 셀을 `stale`로 표시합니다. FR-R5의 사이드카 로그(`.cell<n>.log`)는 올리지 않습니다.
   - `message`(선택, 0~500자)와 각 부분의 `sha256`, 크기, `created_at`, 올린 주체.
 - **올리기.** `POST /notebooks`로 노트북을 만들고, `POST /notebooks/{notebook_id}/versions`(`multipart/form-data`, 부분 `source`·`run`·`message`)로 판을 더합니다. 새 판 번호는 D1 한 문장(`UPDATE notebooks SET latest_version = latest_version + 1 WHERE … RETURNING`)으로 정하므로 동시에 올려도 번호가 겹치지 않습니다. 본문을 R2에 먼저 쓰고 D1에 행을 넣습니다. D1이 실패해 남은 R2 객체는 Cron이 지웁니다.
 - **누가.** 만들기와 판 올리기: 로그인 세션, 또는 그 계정의 `main_server`·`computer` 기기 토큰(공유 게시와 같은 범위, `client`는 403). 제목·공개 범위·`share_id` 바꾸기와 지우기: 계정 권한(세션 또는 `main_server`) 또는 그 노트북을 만든 기기 [provisional]. 다른 계정에서는 비공개 노트북이 없는 것과 같습니다(404).
