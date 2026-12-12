@@ -373,9 +373,12 @@ def test_fr_r3_runs_magic_exposes_logs_as_json(scratch):
     assert magic.current["metadata"]["darkpyonix"]["run_id"] == second.run_id
     assert magic.current["cells"][0]["outputs"][0]["text"] == "2\n"
     assert magic[-1]["metadata"]["darkpyonix"]["run_id"] == first.run_id
-    assert magic[first.run_id]["cells"][0]["outputs"] == [stream("1\n")]
+    # One record per session (FR-R1): the re-run cell shows the second run's output, while
+    # reading the first run keeps that run's fields.
+    assert magic[first.run_id]["cells"][0]["outputs"] == [stream("2\n")]
+    assert magic[first.run_id]["metadata"]["darkpyonix"]["status"] == "ok"
     assert [s["run_id"] for s in magic.list()] == [second.run_id, first.run_id]
-    assert magic.list(limit=1)[0]["path"] == os.path.join(store.dir, second.run_id + ".ipynb")
+    assert magic.list(limit=1)[0]["path"] == os.path.join(store.dir, first.run_id + ".ipynb")
     for value in (magic.current, magic.latest, magic[-1], magic[first.run_id], magic.list(), magic.dir):
         json.dumps(value)
 
@@ -429,7 +432,10 @@ out = {
     "no_result": r.cells[1].result, "stream_name": r.cells[1].outputs[0].name,
     "by_title": r.cell("greet").index, "by_index": r.cell(2).title,
     "by_id": r.cell("c-greet").title,
-    "path": r.path, "file_equals_notebook": json.load(open(r.path)) == r.notebook,
+    "path": r.path,
+    "file_equals_notebook": json.load(open(r.path))["cells"][:3] == r.notebook["cells"][:3]
+        and json.load(open(r.path))["metadata"]["darkpyonix"]["session_id"]
+        == r.notebook["metadata"]["darkpyonix"]["session_id"],
     "notebook_is_plain": type(r.notebook) is dict and type(r.notebook["cells"][0]) is dict,
     "dumps_roundtrip": json.loads(json.dumps(r)) == r.notebook,
     "current_id": c.run_id, "current_path": c.path,
@@ -480,7 +486,8 @@ def test_fr_r3_runs_magic_attribute_access_in_kernel_cell(scratch, dp_home, pyth
         first = run([1, 2])
         second = run([3])
         nb = c.request("runs.get", {"run_id": second})
-        outs = [o for cell in nb["cells"] for o in cell["outputs"]]
+        outs = [o for cell in nb["cells"] if cell["metadata"]["darkpyonix"]["index"] == 3
+                for o in cell["outputs"]]
         text = "".join(o["text"] for o in outs if o["output_type"] == "stream" and o["name"] == "stdout")
         assert text and not [o for o in outs if o["output_type"] == "error"], nb
         got = json.loads(text)
@@ -495,14 +502,14 @@ def test_fr_r3_runs_magic_attribute_access_in_kernel_cell(scratch, dp_home, pyth
     assert got == {
         "is_dict": True,
         "latest_id": first, "status": "ok", "params": {},
-        "positions": [0, 1, 2],
+        "positions": [0, 1, 2, 3],
         "text": "hello 21\nagain\n", "stderr": "oops\n",
         "preamble_text": "", "result": "42",
         "no_result": None, "stream_name": "stdout",
         "by_title": 1, "by_index": "answer", "by_id": "greet",
         "path": os.path.join(log_dir, first + ".ipynb"), "file_equals_notebook": True,
         "notebook_is_plain": True, "dumps_roundtrip": True,
-        "current_id": second, "current_path": os.path.join(log_dir, second + ".ipynb"),
+        "current_id": second, "current_path": os.path.join(log_dir, first + ".ipynb"),
         "by_id_id": first, "last_id": first,
         "list_ids": [second, first], "list_path": os.path.join(log_dir, first + ".ipynb"),
         "missing_cell": "KeyError", "missing_attr": "AttributeError",
@@ -518,13 +525,14 @@ def test_fr_r1_index_lists_runs_newest_first_and_is_rebuilt_when_corrupt(scratch
         run.started_at = "2026-10-03T14:22:3%d.000Z" % i
         store.begin(run)
         finish(store, run)
+        store.new_session()   # one record per session (FR-R1): three records
         ids.append(run.run_id)
     index = os.path.join(store.dir, "index.json")
     with open(index, encoding="utf-8") as f:
         data = json.load(f)
     assert [r["run_id"] for r in data["runs"]] == ids[::-1]
     for r in data["runs"]:
-        for key in ("run_id", "status", "started_at", "ended_at", "mode"):
+        for key in ("run_id", "session_id", "status", "started_at", "ended_at", "mode"):
             assert key in r
 
     with open(index, "w") as f:
@@ -576,36 +584,11 @@ z = 3
 """
 
 
-def _load(path, monkeypatch):
-    """The real parser once #8 lands; until then a hand-built document of SOURCE's shape."""
-    try:
-        return dpformat.load(path)
-    except NotImplementedError:
-        pass
-
-    def fake_load(p):
-        text = open(p, encoding="utf-8").read()
-        parts = text.split("# %% [code]\n")
-        cells = [dpformat.Cell(0, "preamble", parts[0], source_sha256=sha(parts[0]))]
-        for i, body in enumerate(parts[1:], 1):
-            meta, cid = {}, None
-            if body.startswith("# @id:"):
-                line, body = body.split("\n", 1)
-                cid = json.loads(line.split(":", 1)[1])
-                meta = {"id": cid}
-            cells.append(dpformat.Cell(i, "code", body, raw_type="code", metadata=meta,
-                                       source_sha256=sha(body), id=cid))
-        return dpformat.NotebookDocument(p, cells, sha(text))
-
-    monkeypatch.setattr(dpformat, "load", fake_load)
-    return fake_load(path)
-
-
-def test_fr_r4_document_maps_latest_outputs_and_marks_stale(scratch, monkeypatch):
+def test_fr_r4_document_maps_latest_outputs_and_marks_stale(scratch):
     path = os.path.join(scratch, "train.py")
     with open(path, "w") as f:
         f.write(SOURCE)
-    doc = _load(path, monkeypatch)
+    doc = dpformat.load(path)
     store = runs.RunStore(path, kernel_id_for(path))
 
     old = make_run(path, run_id="20261003-100000-0001")
@@ -663,11 +646,10 @@ def test_fr_r4_document_maps_latest_outputs_and_marks_stale(scratch, monkeypatch
     assert all("outputs" not in c for c in viewer["cells"])
 
 
-def test_fr_r4_document_without_runs(scratch, monkeypatch):
+def test_fr_r4_document_without_runs(scratch):
     path = os.path.join(scratch, "fresh.py")
     with open(path, "w") as f:
         f.write(SOURCE)
-    _load(path, monkeypatch)
     got = document.build_document(path)
     assert got["latest_run"] is None
     assert all(c["outputs"] == [] and c["stale"] is False for c in got["cells"])

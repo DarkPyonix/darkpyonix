@@ -1,7 +1,7 @@
 // FR-H2 (#132): `GET /pkarr/watch` long-polls the account's address records for changes.
 
 import { describe, expect, it } from "vitest";
-import { call, hubEnv, irohRecord, linkDevice, linkDeviceTokens, makeDeps, newDevice, signIn } from "./helpers";
+import { call, freshWindow, hubEnv, irohRecord, linkDevice, linkDeviceTokens, makeDeps, newDevice, signIn } from "./helpers";
 
 const RELAY = "https://relay.example./";
 
@@ -135,12 +135,13 @@ describe("pkarr watch", () => {
     // wrangler.toml binds WATCH_LIMITER (6 per device token per minute).
     const { deps, b, tokenA } = await account(309);
     const statuses: number[] = [];
+    await freshWindow();
     for (let i = 0; i < 7; i++) {
       statuses.push((await call(deps, "GET", `/pkarr/watch?keys=${b.z32}&since=0`, { token: tokenA })).status);
     }
     expect(statuses.slice(0, 6)).toEqual([204, 204, 204, 204, 204, 204]);
     expect(statuses[6]).toBe(429);
-  });
+  }, 120_000);
 
   it("test_fr_h2_idle_watch_reads_only_the_version_row", async () => {
     const statements: string[] = [];
