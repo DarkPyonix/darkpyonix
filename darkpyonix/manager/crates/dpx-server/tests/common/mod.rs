@@ -160,8 +160,11 @@ impl Drop for SubGuard {
     }
 }
 
+/// The session every fake run belongs to: a kernel keeps one run record per session (FR-R1).
+pub const FAKE_SESSION_ID: &str = "20261003-120000-5e55";
+
 fn summary(run_id: &str, status: &str, mode: &str) -> Value {
-    json!({"run_id": run_id, "status": status, "mode": mode, "started_at": now()})
+    json!({"run_id": run_id, "session_id": FAKE_SESSION_ID, "status": status, "mode": mode, "started_at": now()})
 }
 
 fn notebook(summary: &Value) -> Value {

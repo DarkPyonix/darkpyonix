@@ -778,11 +778,11 @@ fn check_run_ref(run_ref: &str) -> ApiResult<()> {
     }
 }
 
-/// `RunSummary` from a run log's `metadata.darkpyonix` (FR-R1).
+/// `RunSummary` from a session record read as one run: `metadata.darkpyonix` (FR-R1).
 pub fn run_summary(nb: &Value, runs_dir: &str) -> Value {
     let meta = nb.pointer("/metadata/darkpyonix").cloned().unwrap_or_else(|| json!({}));
     let mut out = Map::new();
-    for k in ["run_id", "status", "mode", "started_at"] {
+    for k in ["run_id", "session_id", "status", "mode", "started_at"] {
         out.insert(k.into(), meta.get(k).cloned().unwrap_or(Value::Null));
     }
     for k in ["cells", "params", "ended_at", "duration"] {
@@ -796,8 +796,8 @@ pub fn run_summary(nb: &Value, runs_dir: &str) -> Value {
             out.insert("duration".into(), json!((t1 - t0).as_seconds_f64()));
         }
     }
-    if let Some(run_id) = out.get("run_id").and_then(Value::as_str) {
-        let path = std::path::Path::new(runs_dir).join(format!("{run_id}.ipynb"));
+    if let Some(session_id) = out.get("session_id").and_then(Value::as_str) {
+        let path = std::path::Path::new(runs_dir).join(format!("{session_id}.ipynb"));
         out.insert("path".into(), Value::String(path.to_string_lossy().into_owned()));
     }
     Value::Object(out)

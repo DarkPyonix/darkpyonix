@@ -24,9 +24,11 @@ info:
     `DELETE /kernels/{kernel_id}?force=true` kills a process.
 
 
-    **Runs.** Every run is recorded beside the file as
+    **Runs.** Every run is recorded beside the file in its kernel session''s record
 
-    `__runs__/<file name>/<run_id>.ipynb` (nbformat 4). Outputs in this API use the nbformat 4
+    `__runs__/<file name>/<session_id>.ipynb` (nbformat 4): one record per kernel session, where a
+
+    re-run cell replaces its outputs (SPEC FR-R1). Outputs in this API use the nbformat 4
 
     output schema verbatim.
 
@@ -2605,6 +2607,11 @@ components:
       properties:
         run_id:
           $ref: '#/components/schemas/RunId'
+        session_id:
+          allOf:
+          - $ref: '#/components/schemas/RunId'
+          description: The kernel session whose record holds this run; equal to the run id of the
+            session's first run (SPEC FR-R1).
         status:
           $ref: '#/components/schemas/RunStatus'
         mode:
@@ -2634,7 +2641,7 @@ components:
           description: Seconds.
         path:
           type: string
-          description: Absolute path of the run log file.
+          description: Absolute path of the session record file that holds this run.
         started_by:
           type:
           - object

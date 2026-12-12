@@ -474,6 +474,10 @@ class Executor(object):
         self._reset_requested = False
         self._ns = self._new_namespace()
         self.execution_count = 0
+        try:
+            self.store.new_session()  # FR-R1: a restart opens a new run record
+        except Exception as exc:
+            self._log("run store new_session failed: %r" % (exc,))
         self._preamble_done = False
         self._future_flags = 0
         if self._main_module is not None:
