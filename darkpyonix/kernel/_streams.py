@@ -72,6 +72,7 @@ class _Stream:
         self.method, self.path, self.query, self.headers = request
         self.q = queue.Queue()  # type: queue.Queue
         self.queued = 0
+        self.start_seq = 0  # last event seq before this stream was registered (FR-K9)
         self.closed = False
         self.lock = threading.Lock()
 
@@ -154,6 +155,8 @@ class StreamHub:
         st = _Stream("st_" + secrets.token_hex(6), kind, sock, label, request)
         with self._lock:
             self._streams[st.id] = st
+        # The stream starts here, before the adopt reply: every later event is in its queue.
+        st.start_seq = self._events.seq
         threading.Thread(target=self._run, args=(st,), name="dkp-stream", daemon=True).start()
         return st.id
 
@@ -264,7 +267,7 @@ class StreamHub:
             return
         # The listener already queues live events; the replay below is merged by seq.
         if since is None:
-            cursor = self._events.seq
+            cursor = st.start_seq
             replay, oldest = [], None  # type: List[Dict[str, Any]], Optional[int]
         else:
             replay, oldest = self._events.since(since)
@@ -279,10 +282,16 @@ class StreamHub:
         history = "history" in st.caps
         now = time.monotonic()
         next_ka = now + KEEPALIVE
-        next_presence = now
+        next_presence = now          # join at once, then renew on time even while events flow
         while not st.closed:
+            now = time.monotonic()
+            if now >= next_presence:
+                if not self._peer_open(st):
+                    return
+                self._heartbeat_presence(st)
+                next_presence = now + PRESENCE_HEARTBEAT
             try:
-                item = st.q.get(timeout=POLL)
+                item = st.q.get(timeout=max(0.0, min(POLL, next_presence - now)))
             except queue.Empty:
                 item = None
             if item is _STOP:
@@ -302,9 +311,6 @@ class StreamHub:
             if not self._peer_open(st):
                 return
             now = time.monotonic()
-            if now >= next_presence:
-                self._heartbeat_presence(st)
-                next_presence = now + PRESENCE_HEARTBEAT
             if now >= next_ka:
                 if not self._send(st, b": keepalive\n\n"):
                     return
@@ -315,6 +321,8 @@ class StreamHub:
             history = "history" in st.caps
         if not history and event.get("type") in OUTPUT_EVENTS:
             return True  # FR-K9: no history capability, no outputs
+        if "read" not in st.caps:
+            event = _wsync.blank_sources(event)  # FR-K9: no read capability, no cell code
         return self._send(st, sse_frame(event))
 
     # ------------------------------------------------------------ run-wait long poll

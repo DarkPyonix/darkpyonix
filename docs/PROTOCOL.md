@@ -13,6 +13,9 @@
 |---|---|---|
 | `kernels/<kernel_id>.log` | 0600 | 커널 자신의 진단 로그(사용자 출력이 아님) |
 | `locks/<kernel_id>.lock` | 0600 | 파일당 커널 하나를 보장하는 OS 잠금 |
+| `terms/<term_id>.restore.json` | 0600 (폴더 0700) | 재부팅 뒤 복원 상태(SPEC FR-M12). 키퍼만 쓰고 매니저가 시작할 때만 읽음. 환경 변수와 화면은 없음 |
+| `sockets/<term_id>.sock` | 0600 (폴더 0700) | POSIX 전용. 터미널 키퍼의 소켓(§7.2). 경로 한도를 넘을 때는 커널 소켓과 같은 대체 폴더 |
+| `sockets/vscode-cli/<term_id>.sock` | 링크 | 영구 셸의 `VSCODE_IPC_HOOK_CLI`. 키퍼가 지금 에디터 서버의 소켓으로 바꿔 거는 심볼릭 링크(§7.2 `SET_CLI_HOOK`) |
 | `sockets/<kernel_id>.sock` | 0600 (폴더 0700) | POSIX 전용. 커널의 제어 채널(§3)인 유닉스 도메인 소켓. 스트림 넘김(§3.7)도 여기서 받습니다. 경로가 OS 한도(macOS 104바이트, Linux 108바이트)를 넘으면 `<tempfile.gettempdir()>/darkpyonix-<uid>/<kernel_id>.sock`(폴더 0700)을 씁니다. 실제 경로는 announce의 `control`로 알립니다 |
 
 Windows 커널의 제어 채널은 이름 있는 파이프 `\\.\pipe\darkpyonix-<user_tag>-<kernel_id>`입니다. 파일이 아니라서 런타임 홈 아래에 없습니다. 이름은 announce의 `control`로 알립니다.
@@ -163,13 +166,13 @@ INTENT D5. 사용자 결정(2026-10-04): "같은 컴퓨터의 같은 계정만 �
 | `run.queued` | `{run_id, position}` |
 | `run.started` | `{run_id, mode, cells: [int], cell_ids: [str\|null], params}` |
 | `run.finished` | `{run_id, status: "ok"\|"error"\|"interrupted"\|"cancelled", duration}` |
-| `cell.started` | `{run_id, index, cell_id, execution_count}` |
+| `cell.started` | `{run_id, index, cell_id, execution_count, group?: {head, end}}` |
 | `cell.finished` | `{run_id, index, cell_id, status: "ok"\|"error"\|"interrupted", duration}` |
 | `output` | `{run_id, index, cell_id, output: <nbformat 4 output>}` |
 | `output.clear` | `{run_id, index, cell_id, wait: bool}` |
 | `replay_truncated` | `{oldest_seq}` |
 
-`index`는 실행이 읽은 파일에서의 셀 위치이고, `cell_id`는 그 셀의 공유 문서 ID(§4, `doc.snapshot`의 `cell_id`)입니다. 실행 중에 셀이 옮겨지거나 지워져도 `cell_id`로 셀을 찾아야 합니다. 실행이 시작될 때 공유 문서와 파일이 맞지 않으면(커널이 문서를 들고 있지 않을 때 등) `cell_id`는 `null`입니다. `run.started`의 `cell_ids`는 `cells`와 같은 순서·길이의 배열이고 같은 규칙을 따릅니다.
+`index`는 실행이 읽은 파일에서의 셀 위치이고, `cell_id`는 그 셀의 공유 문서 ID(§4, `doc.snapshot`의 `cell_id`)입니다. 실행 중에 셀이 옮겨지거나 지워져도 `cell_id`로 셀을 찾아야 합니다. 실행이 시작될 때 공유 문서와 파일이 맞지 않으면(커널이 문서를 들고 있지 않을 때 등) `cell_id`는 `null`입니다. `run.started`의 `cell_ids`는 `cells`와 같은 순서·길이의 배열이고 같은 규칙을 따릅니다. `cell.started`의 선택 필드 `group: {head, end}`는 그 셀이 닫힌 `[parallel]`..`[concurrent]` 묶음에 속할 때만 들어갑니다(SPEC FR-X9, PR-4 필드 추가).
 
 `output`의 `output` 필드는 nbformat 4의 출력 객체(`stream`, `display_data`, `execute_result`, `error`)를 그대로 씁니다. 같은 셀의 연속된 `stream` 출력은 커널이 최대 50 ms 동안 모아서 하나로 보냅니다.
 
@@ -295,11 +298,12 @@ TLS, HTTP/2, P2P 터널 위의 연결에는 넘길 날 소켓이 없습니다. �
 
 `Presence = {client_id, nickname, user, avatar?, capabilities, focused_cell_id?, focused_at?, cursor?, last_seen}`.
 
-`DocumentCell = {cell_id, index, type, raw_type, title, metadata, source, source_sha256, version, lock?, conflict?}`.
+`DocumentCell = {cell_id, index, type, raw_type, title, metadata, source, source_sha256, version, lock?, conflict?, row?, width?, group?}`.
 
 - `source`는 파서(FORMAT §2.4)가 낸 본문 그대로입니다. 표식과 메타데이터 줄은 빠지고, 다음 표식 앞의 빈 줄(앞 셀 본문에 속함)과 줄 끝(`\r\n` 포함)은 남습니다. 클라이언트가 이 값을 바꾸지 않고 돌려보내면 파일 바이트도 바뀌지 않습니다.
 - `type`은 정규 타입(소문자, 별칭 해석, 타입 없는 표식은 `code`, 첫 셀은 `preamble`)이고, `raw_type`은 표식의 `[ ]` 안에 쓰인 그대로(없으면 `null`)입니다. 표시는 `type`으로, 원문 보존이 필요하면 `raw_type`을 씁니다.
 - `title`은 표식의 제목이고 없으면 `null`입니다.
+- `row`(`int | null`), `width`(`str | null`, 세로 배치에서는 `null`), `group`(`{head: int, end: int} | null`)은 파서가 문서에서 계산하는 선택 필드이며 파일로 직렬화하지 않습니다(SPEC FR-F7, FR-X7, PR-4).
 
 **스냅숏의 `seq`.** `seq`는 **스냅숏에 이미 반영된 마지막 이벤트의 번호**입니다. 클라이언트는 `subscribe since=seq`(HTTP는 `?since=seq`)로 구독하고, `seq`가 그보다 큰 이벤트만 스냅숏 위에 적용합니다. 커널은 문서 상태를 바꾸는 일과 그 이벤트를 내는 일을 한 잠금 안에서 하고, 스냅숏도 같은 잠금 안에서 만듭니다. 따라서 스냅숏과 경쟁한 편집은 스냅숏에 들어 있거나(`seq` 이하) 구독으로 오거나(`seq` 초과) 둘 중 정확히 하나입니다. 클라이언트가 `seq`가 자기 것 이하인 이벤트를 받으면 무시합니다(재연결로 겹칠 때).
 
@@ -366,10 +370,57 @@ SPEC FR-A5, FR-A6, FR-K10, PR-7, INTENT D17. 커널 접근 토큰(초기, 로그
   - 초기 토큰: 매니저가 `tokens.issue {kind: "initial", capabilities: [다섯 모두]}`를 보내고 받은 `token`을 응답합니다.
   - 커널 로그인: 매니저가 자기 비밀번호를 확인한 뒤(SPEC FR-A4) `tokens.issue {kind: "login", capabilities: [다섯 모두]}`를 보냅니다.
   - 공유 발급: `tokens.issue {kind: "share", capabilities, label?, expires_at?}`. 커널이 `share_id`를 정합니다.
-  - 요청마다 확인: 매니저는 클라이언트가 낸 토큰이 마스터 토큰이나 매니저 공유 토큰(`manager.db`)이 아니면 `tokens.verify {token}`을 보냅니다. `valid`이면 `capabilities`로 권한을 검사합니다(SPEC FR-A3). `revoked`이면 `401 token_revoked`입니다.
+  - 요청마다 확인: 매니저는 클라이언트가 낸 토큰이 마스터 토큰이나 매니저 공유 토큰(`manager.db`)이 아니면 `tokens.verify {token}`을 보냅니다. URL이 지목한 커널이 모르는 토큰이 `dpk_`로 시작하면 떠 있는 다른 커널들에도 묻고, 주인이 있으면 `404`(다른 커널 경로) 또는 `403`(커널을 지목하지 않는 경로)으로 답합니다(SPEC FR-A6). `valid`이면 `capabilities`로 권한을 검사합니다(SPEC FR-A3). `revoked`이면 `401 token_revoked`입니다.
   - 철회: `tokens.revoke {share_id}`. 커널은 토큰을 거두고 그 공유로 넘겨받은 스트림을 닫습니다(§3.7.4와 같은 일).
-- **영속화.** 커널은 토큰 값을 두지 않고 SHA-256 해시, `kind`, `capabilities`, `share_id`, `label`, `created_at`, `expires_at`, `revoked_at`만 둡니다. 토큰은 `secrets.token_urlsafe(32)`이라 소금 없는 SHA-256으로 충분하고, 비교는 `hmac.compare_digest`입니다. 쓸 때는 임시 파일에 쓰고 `os.replace`로 바꿉니다. 거둔 토큰은 거둔 표시로 남깁니다(2025 `blacklisted`).
-- **저장소 위치 [provisional].** `<노트북 옆 __runs__/파일이름/>tokens.json`(런타임 홈이 아니라 실행 기록 폴더, 권한 0600). 커널만 읽고 쓰고, 노트북 파일 옆에 있어 커널이 꺼져도 남고 홈이 달라도 같은 파일의 토큰입니다. 커널은 0.5초마다 자기 파일이 있는지 보고, 지워진 것을 알아채면 저장소를 지웁니다(SPEC FR-S5 감시와 별개의 스레드). 파일이 없으면 커널이 뜰 수 없으므로 그 토큰은 더 확인되지 않습니다. 커널이 꺼져 있는 동안 파일이 지워졌다 같은 경로에 다시 만들어지면 옛 토큰이 되살아납니다(알려진 한계, 사용자 확인 대기).
+- **형식.** 토큰은 `dpk_` + `secrets.token_urlsafe(32)`입니다(오너 결정 2026-11-23). 접두어는 매니저가 커널 접근 토큰을 알아보는 데만 씁니다.
+- **영속화.** 커널은 토큰 값을 두지 않고 SHA-256 해시, `kind`, `capabilities`, `share_id`, `label`, `created_at`, `expires_at`, `revoked_at`만 둡니다. 토큰의 난수 부분이 `secrets.token_urlsafe(32)`이라 소금 없는 SHA-256으로 충분하고, 비교는 `hmac.compare_digest`입니다. 쓸 때는 임시 파일에 쓰고 `os.replace`로 바꿉니다. 거둔 토큰은 거둔 표시로 남깁니다(2025 `blacklisted`).
+- **저장소 위치** *[leader decision, 2026-12-05]***.** `<노트북 옆 __runs__/파일이름/>tokens.json`(런타임 홈이 아니라 실행 기록 폴더, 권한 0600). 커널만 읽고 쓰고, 노트북 파일 옆에 있어 커널이 꺼져도 남고 홈이 달라도 같은 파일의 토큰입니다. 커널은 0.5초마다 자기 파일이 있는지 보고, 지워진 것을 알아채면 저장소를 지웁니다(SPEC FR-S5 감시와 별개의 스레드). 파일이 없으면 커널이 뜰 수 없으므로 그 토큰은 더 확인되지 않습니다. 커널이 꺼져 있는 동안 파일이 지워졌다 같은 경로에 다시 만들어지면 옛 토큰이 되살아납니다(알려진 한계, 사용자 확인 대기).
 - **스트림 닫기 연결점.** `TokenStore(close_streams=...)`가 `tokens.revoke`의 `closed` 수를 정합니다. 넘겨받은 스트림(§3.7)을 닫는 코드(#47)가 이 함수를 채웁니다. 그 전에는 0입니다.
 - **지운 설계.** 2026-10-04 초안의 런타임 홈 `tokens/<kernel_id>.json`(같은 계정의 모든 매니저가 함께 읽고 쓰는 파일)과 `tokens/<kernel_id>.lock`은 지웁니다.
 - **측정.** 매니저는 요청마다 커널에 한 번 묻습니다. 커널은 메모리에서 답하므로 제어 채널 왕복 한 번입니다. 지연은 #48 구현 때 재고 SPEC NFR-M2 옆에 적습니다.
+
+## 7. 영구 터미널 키퍼 (SPEC FR-M11, INTENT D28)
+
+### 7.1 발견: `term`과 `term_bye` (키퍼 → 그룹)
+
+키퍼는 커널과 같은 그룹, 같은 `user_tag`와 `home` 규칙(§2)을 씁니다. 매니저의 query(§2.3)에도 답합니다. 커널만 찾는 클라이언트는 모르는 `op`를 무시합니다.
+
+```json
+{
+  "dkp": 1, "op": "term", "user_tag": "…", "home": "/home/u/.darkpyonix", "nonce": "8f2c…",
+  "term_id": "t_9c1e0b7a44d2f3a51e08", "pid": 51234, "child_pid": 51240,
+  "control": "/home/u/.darkpyonix/sockets/t_9c1e0b7a44d2f3a51e08.sock",
+  "state": "running", "argv": ["/bin/zsh", "-l"], "cwd": "/home/u/exp", "project": "/home/u/exp",
+  "tags": {"profile": "persistent"}, "title": "zsh", "size": {"rows": 30, "cols": 120},
+  "live_offset": 182733, "clients": 1, "started_at": "2026-11-30T08:01:02Z", "host": "macmini",
+  "keeper": {"proto": 1, "version": "0.1.0"}
+}
+```
+
+`term_id`는 `t_`와 무작위 16진수 20자입니다. `state`는 `running | exited`이고, `exited`이면 `exit: {"code": 0, "signal": null, "at": "…"}`가 붙습니다. 키퍼는 시작을 마쳤을 때, `state`·`title`·`size`·`clients`가 바뀔 때, query에 답할 때, 5초마다 보냅니다. 끝나기 직전에 `{"dkp": 1, "op": "term_bye", "user_tag": "…", "term_id": "t_…", "pid": 51234}`을 보냅니다. 15초 동안 announce가 없거나 `pid`가 살아 있지 않으면 목록에서 뺍니다. 키퍼는 announce를 파일로 남기지 않습니다.
+
+### 7.2 키퍼 소켓
+
+프레임은 `u32` 길이(빅엔디언, 형식 바이트와 본문 포함, 최대 1 MiB) + `u8` 형식 + 본문입니다. 제어 본문은 UTF-8 JSON이고, 출력과 입력은 원래 바이트입니다. 연결의 첫 프레임은 클라이언트의 `HELLO`입니다.
+
+| 형식 | 방향 | 본문 |
+|---|---|---|
+| `0x01 HELLO` | 클라이언트 → 키퍼 | `{proto: 1, from_offset?, epoch?, size?}` |
+| `0x02 INPUT` | 클라이언트 → 키퍼 | 바이트 |
+| `0x03 RESIZE` | 클라이언트 → 키퍼 | `{rows, cols}`. 가장 최근에 크기를 준 클라이언트를 따릅니다 |
+| `0x04 KILL` | 클라이언트 → 키퍼 | `{signal?}` |
+| `0x05 SET_CLI_HOOK` | 클라이언트 → 키퍼 | `{path}`: 지금 에디터 서버의 `VSCODE_IPC_HOOK_CLI` |
+| `0x06 REMOVE` | 클라이언트 → 키퍼 | `{}`. 끝난 터미널만; 실행 중이면 `ERROR conflict` |
+| `0x07 SET_RESTORE` | 클라이언트 → 키퍼 | `{agent: {kind, resume_id}}`: 재부팅 뒤 이 에이전트를 재개 ID로 다시 띄움(SPEC FR-M12) |
+| `0x81 ATTACHED` | 키퍼 → 클라이언트 | `{proto: 1, epoch, info}`. `info`는 §7.1 announce와 같은 필드 |
+| `0x82 SNAPSHOT` | 키퍼 → 클라이언트 | `u32` JSON 길이, `{offset, size}`, 바이트: `from_offset`이 없거나 고리 밖이거나 `epoch`가 다를 때, 고리의 맨 앞부터. `size`는 스냅숏 전체의 바이트 수, `offset`은 스냅숏 전체 다음의 오프셋. 이 프레임에는 앞의 64 KiB까지만 담기고, 나머지는 이어지는 `OUTPUT` 프레임으로 옵니다(아래) |
+| `0x83 OUTPUT` | 키퍼 → 클라이언트 | `u64` 오프셋(이 바이트의 첫 오프셋), 바이트 |
+| `0x84 INFO` | 키퍼 → 클라이언트 | announce와 같은 필드가 바뀔 때 |
+| `0x85 EXIT` | 키퍼 → 클라이언트 | `{code, signal}`. 키퍼는 연결을 닫지 않습니다(끝난 터미널도 붙을 수 있음) |
+| `0x86 ERROR` | 키퍼 → 클라이언트 | `{code, message}`. `code`는 `bad_frame`, `unsupported_proto`, `conflict` |
+
+파이프 서버의 계정을 읽을 수 없는 클라이언트는 `darkpyonix term attach --frames ID`를 띄워 그 표준 입출력으로 같은 프레임을 주고받습니다. 이 명령이 계정을 확인한 뒤 바이트를 그대로 중계합니다(SPEC FR-M11).
+
+어떤 프레임도 1 MiB를 넘지 않습니다. 고리 버퍼(기본 4 MiB)는 한 프레임보다 크므로, 붙을 때 보내는 고리의 내용은 나뉘어 갑니다. 스냅숏은 `SNAPSHOT` 프레임 하나(`{offset, size}`와 처음 바이트) 뒤에 나머지를 64 KiB 이하의 `OUTPUT` 프레임으로 잇고, 각 `OUTPUT`의 오프셋은 앞 프레임 바이트의 바로 다음입니다. 클라이언트는 `SNAPSHOT` 바이트와 그 뒤 `OUTPUT` 바이트를 이어 `size` 바이트를 모으면 스냅숏 전체를 얻습니다. `from_offset`부터 다시 보낼 때도 64 KiB 이하의 `OUTPUT` 프레임으로 나누어 오프셋이 이어지게 보냅니다.
+
+`epoch`는 키퍼가 시작할 때 정하는 무작위 값이고, 오프셋은 그 키퍼가 받은 출력의 바이트 수입니다. 느린 클라이언트의 보낼 몫이 고리 크기를 넘으면 키퍼는 그 클라이언트를 끊고, 클라이언트는 `from_offset`으로 다시 붙습니다. 연결이 끊겨도 터미널은 그대로입니다.

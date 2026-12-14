@@ -77,6 +77,33 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  rust-macos-terminals:
+    name: Rust terminals on macOS
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: darkpyonix/manager
+    env:
+      DARKPYONIX_HOME: ${{ github.workspace }}/.scratch/home
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: darkpyonix/manager
+      - name: Persistent terminals and their restore through the binary (FR-M11, FR-M12; #184)
+        run: |
+          # Real keepers under the real binary. A restore test that did not run is a failure.
+          set -o pipefail
+          cargo test -p darkpyonix --test term_cli -- --test-threads=1 2>&1 | tee term-macos.log
+          for t in test_fr_m12_dedicated_manager_restores_terminals_at_start \
+                   test_fr_m12_restored_shell_has_no_manager_token \
+                   test_fr_m12_ephemeral_manager_does_not_restore; do
+            grep -q "$t ... ok" term-macos.log || { echo "::error::$t did not pass on macOS"; exit 1; }
+          done
+
   python-windows:
     name: Python on Windows (${{ matrix.python }})
     runs-on: windows-latest
@@ -98,13 +125,16 @@ jobs:
         shell: pwsh
         run: |
           # The real-pipe tests must run on Windows; a skip there is a failure.
-          python -m pytest -rs -p no:cacheprovider tests/test_fr_a1_windows_pipe.py tests/test_fr_k9_windows_handoff.py tests/test_nfr_k2_stdlib_only.py 2>&1 | Tee-Object -FilePath pytest-win.log
+          python -m pytest -rs -p no:cacheprovider tests/test_fr_a1_windows_pipe.py tests/test_fr_k9_windows_handoff.py tests/test_fr_m11_term_keeper_windows.py tests/test_nfr_k2_stdlib_only.py 2>&1 | Tee-Object -FilePath pytest-win.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Select-String -Path pytest-win.log -Pattern "needs a Windows named pipe") {
             Write-Error "real Windows pipe tests were skipped"; exit 1
           }
           if (Select-String -Path pytest-win.log -Pattern "SKIPPED.*k9") {
             Write-Error "the Windows handoff test was skipped"; exit 1
+          }
+          if (Select-String -Path pytest-win.log -Pattern "Windows ConPTY keeper") {
+            Write-Error "the Windows terminal keeper tests were skipped"; exit 1
           }
 
   rust-windows:

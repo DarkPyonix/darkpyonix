@@ -4,14 +4,17 @@ Standard library only; Python 3.8+.
 
 Layout (INTENT D8)::
 
-    <dir of file>/__runs__/<file name>/<run_id>.ipynb         one run = one nbformat 4.5 notebook
-    <dir of file>/__runs__/<file name>/<run_id>.cell<i>.log   FR-R5 overflow of cell i's streams
-    <dir of file>/__runs__/<file name>/index.json             run summaries, newest first
+    <dir of file>/__runs__/<file name>/<session_id>.ipynb        one kernel session = one record
+    <dir of file>/__runs__/<file name>/<session_id>.cell<i>.log  FR-R5 overflow of cell i's streams
+    <dir of file>/__runs__/<file name>/index.json                run summaries, newest first
+
+A session starts at kernel start or restart; its id is the run id of its first run. A cell
+run again in the same session replaces its outputs (FR-R1).
 
 ``__runs__/`` is tracked by Git by default; this module never writes a ``.gitignore``.
 
-Threading: ``RunStore.update`` only marks the run dirty; a daemon writer thread rewrites the
-log at most once per second. ``begin`` and ``finish`` write synchronously. Every write is
+Threading: ``RunStore.update`` only marks the run's session dirty; a daemon writer thread
+rewrites the record at most once per second. ``begin`` and ``finish`` write synchronously. Every write is
 atomic (temporary file in the same directory, then ``os.replace``). The writer snapshots the
 ``Run`` while the executor may still append outputs; output dicts must therefore not be
 mutated in place after they are appended (replace the list item instead, or append a new one).
@@ -28,7 +31,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from darkpyonix._model import Run
+from darkpyonix._model import CellRecord, Run
 from darkpyonix._protocol import DKPError
 
 RUNS_DIRNAME = "__runs__"
@@ -76,9 +79,9 @@ def output_limit() -> int:
 
 # ---------------------------------------------------------------- notebook form (FR-R1)
 
-def _cell_id(run_id: str, index: int, used: set) -> str:
-    """A valid nbformat 4.5 cell id ([a-zA-Z0-9-_]{1,64}), deterministic from run_id+index."""
-    base = "%s-c%d" % (run_id, index)
+def _cell_id(session_id: str, index: int, used: set) -> str:
+    """A valid nbformat 4.5 cell id ([a-zA-Z0-9-_]{1,64}), deterministic from session+index."""
+    base = "%s-c%d" % (session_id, index)
     cid, n = base, 1
     while cid in used:
         cid = "%s-%d" % (base, n)
@@ -87,11 +90,12 @@ def _cell_id(run_id: str, index: int, used: set) -> str:
     return cid
 
 
-def _summary(run_meta: Dict[str, Any]) -> Dict[str, Any]:
-    """RunSummary (without ``path``) from a run's ``metadata.darkpyonix``."""
+def _summary(run_meta: Dict[str, Any], session_id: Optional[str]) -> Dict[str, Any]:
+    """RunSummary (without ``path``) from a run's fields and its session id."""
     started, ended = run_meta.get("started_at"), run_meta.get("ended_at")
     return {
-        "run_id": run_meta.get("run_id"), "status": run_meta.get("status"),
+        "run_id": run_meta.get("run_id"), "session_id": session_id,
+        "status": run_meta.get("status"),
         "mode": run_meta.get("mode"), "cells": list(run_meta.get("cells") or []),
         "params": dict(run_meta.get("params") or {}),
         "started_at": started, "ended_at": ended, "duration": _duration(started, ended),
@@ -123,7 +127,7 @@ def _iso_from_epoch(t: float) -> str:
     return d.strftime("%Y-%m-%dT%H:%M:%S.") + "%03dZ" % (d.microsecond // 1000)
 
 
-def _spill(run_id: str, index: int, outputs: List[Dict[str, Any]],
+def _spill(session_id: str, index: int, outputs: List[Dict[str, Any]],
            limit: int) -> Tuple[List[Dict[str, Any]], str]:
     """Keep at most ``limit`` UTF-8 bytes of stream text; return (outputs, excess text).
 
@@ -166,7 +170,7 @@ def _spill(run_id: str, index: int, outputs: List[Dict[str, Any]],
     notice = {
         "output_type": "stream", "name": notice_name,
         "text": "\n[darkpyonix] stream output over %d bytes; the remaining %d bytes are in %s\n"
-                % (limit, len(rest.encode("utf-8")), sidecar_name(run_id, index)),
+                % (limit, len(rest.encode("utf-8")), sidecar_name(session_id, index)),
     }
     kept.insert(notice_at if notice_at is not None else len(kept), notice)
     return kept, rest
@@ -177,42 +181,78 @@ def _text(output: Dict[str, Any]) -> str:
     return "".join(text) if isinstance(text, list) else str(text)
 
 
-def sidecar_name(run_id: str, index: int) -> str:
-    """``<run_id>.cell<index>.log`` (FR-R5)."""
-    return "%s.cell%d.log" % (run_id, index)
+def sidecar_name(session_id: str, index: int) -> str:
+    """``<session_id>.cell<index>.log`` (FR-R5)."""
+    return "%s.cell%d.log" % (session_id, index)
 
 
-def _render(run: Run, limit: Optional[int]) -> Tuple[Dict[str, Any], Dict[int, str]]:
-    """The run log notebook, and per cell index the stream text spilled past ``limit``."""
+class Session(object):
+    """One kernel session's record (FR-R1): every run from a kernel start or restart.
+
+    ``cells`` holds, per file cell index, the newest record of a finished run and that run's
+    id; cells of runs still going are laid over it when the record is rendered.
+    """
+
+    __slots__ = ("session_id", "started_at", "cells", "summaries", "latest", "active")
+
+    def __init__(self, first: Run) -> None:
+        self.session_id = first.run_id
+        self.started_at = first.started_at
+        self.cells = {}         # type: Dict[int, Tuple[CellRecord, str]]
+        self.summaries = {}     # type: Dict[str, Dict[str, Any]]  finished runs
+        self.latest = first     # the most recently begun run
+        self.active = {}        # type: Dict[str, Run]
+
+    def run_summaries(self) -> List[Dict[str, Any]]:
+        out = dict(self.summaries)
+        for run in self.active.values():
+            out[run.run_id] = _summary(to_notebook_meta(run), self.session_id)
+        return sorted(out.values(), key=_sort_key, reverse=True)
+
+    def merged_cells(self) -> List[Tuple[CellRecord, str]]:
+        merged = dict(self.cells)
+        for run in sorted(self.active.values(), key=lambda r: (r.started_at or "", r.run_id)):
+            for rec in list(run.cells):
+                merged[rec.index] = (rec, run.run_id)
+        return [merged[i] for i in sorted(merged)]
+
+
+_RUN_FIELDS = ("run_id", "status", "mode", "cells", "params", "started_at", "ended_at",
+               "started_by", "interrupted_by")
+
+
+def _render(session: Session, limit: Optional[int]
+            ) -> Tuple[Dict[str, Any], Dict[int, Tuple[str, str]]]:
+    """The session record notebook, and per cell index (run id, stream text spilled past
+    ``limit``)."""
+    run = session.latest
     python = copy.deepcopy(run.python) if run.python else {}
     meta = {
-        "run_id": run.run_id, "kernel_id": run.kernel_id, "file": run.file,
-        "file_sha256": run.file_sha256, "mode": run.mode, "cells": list(run.cell_indexes),
-        "params": copy.deepcopy(run.params), "status": run.status,
-        "started_at": run.started_at, "ended_at": run.ended_at,
+        "session_id": session.session_id, "session_started_at": session.started_at,
+        "kernel_id": run.kernel_id, "file": run.file, "file_sha256": run.file_sha256,
         "python": python, "host": run.host,
-        "started_by": copy.deepcopy(run.started_by),
-        "interrupted_by": copy.deepcopy(run.interrupted_by),
-    }
+    }  # type: Dict[str, Any]
+    meta.update(to_notebook_meta(run))
+    meta["runs"] = session.run_summaries()
     cells = []
-    spilled = {}  # type: Dict[int, str]
+    spilled = {}  # type: Dict[int, Tuple[str, str]]
     used = set()  # type: set
-    for rec in list(run.cells):
+    for rec, run_id in session.merged_cells():
         outputs = copy.deepcopy(list(rec.outputs))
         if limit is not None:
-            outputs, rest = _spill(run.run_id, rec.index, outputs, limit)
+            outputs, rest = _spill(session.session_id, rec.index, outputs, limit)
             if rest:
-                spilled[rec.index] = spilled.get(rec.index, "") + rest
+                spilled[rec.index] = (run_id, rest)
         dp = {
             "index": rec.index, "type": rec.type, "title": rec.title,
             "source_sha256": rec.source_sha256, "status": rec.status,
-            "started_at": rec.started_at, "ended_at": rec.ended_at,
+            "started_at": rec.started_at, "ended_at": rec.ended_at, "run_id": run_id,
         }  # type: Dict[str, Any]
         if rec.cell_id:
             dp["id"] = rec.cell_id
         cells.append({
             "cell_type": "code",
-            "id": _cell_id(run.run_id, rec.index, used),
+            "id": _cell_id(session.session_id, rec.index, used),
             "metadata": {"darkpyonix": dp},
             "source": rec.source,
             "execution_count": rec.execution_count,
@@ -231,8 +271,39 @@ def _render(run: Run, limit: Optional[int]) -> Tuple[Dict[str, Any], Dict[int, s
 
 
 def to_notebook(run: Run) -> Dict[str, Any]:
-    """The nbformat 4.5 form of ``run`` (FR-R1), outputs in full (no FR-R5 spill)."""
-    return _render(run, None)[0]
+    """The record of a session holding only ``run`` (FR-R1), outputs in full (no FR-R5 spill)."""
+    session = Session(run)
+    session.active[run.run_id] = run
+    return _render(session, None)[0]
+
+
+def _view_of(nb: Dict[str, Any], summary: Dict[str, Any]) -> Dict[str, Any]:
+    """The session record ``nb`` read as the run ``summary`` (FR-R1): run fields replaced."""
+    meta = nb.get("metadata", {}).get("darkpyonix")
+    if isinstance(meta, dict) and meta.get("run_id") != summary.get("run_id"):
+        for key in _RUN_FIELDS:
+            meta[key] = copy.deepcopy(summary.get(key))
+    return nb
+
+
+def _migrate(nb: Any) -> bool:
+    """Turn a record from before #196 (one run per file, no ``session_id``) into a session
+    record holding that run. True if ``nb`` changed. Removed on 2027-06-30 (SPEC FR-R1)."""
+    try:
+        meta = nb["metadata"]["darkpyonix"]
+    except (KeyError, TypeError):
+        return False
+    if not isinstance(meta, dict) or "session_id" in meta or not meta.get("run_id"):
+        return False
+    sid = meta["run_id"]
+    meta["session_id"] = sid
+    meta["session_started_at"] = meta.get("started_at")
+    meta["runs"] = [_summary(meta, sid)]
+    for cell in nb.get("cells") or []:
+        dp = (cell.get("metadata") or {}).get("darkpyonix") if isinstance(cell, dict) else None
+        if isinstance(dp, dict):
+            dp.setdefault("run_id", sid)
+    return True
 
 
 # ---------------------------------------------------------------- files
@@ -272,7 +343,11 @@ def _sort_key(summary: Dict[str, Any]) -> Tuple[str, str]:
 # ---------------------------------------------------------------- store (FR-R1, FR-R2, FR-R5)
 
 class RunStore(object):
-    """Run logs of one notebook file, written by the kernel that owns the file."""
+    """Run records of one notebook file, written by the kernel that owns the file.
+
+    One record per kernel session (FR-R1): the first run after a kernel start or
+    ``new_session()`` opens it, later runs of the session go into the same file.
+    """
 
     def __init__(self, file_path: str, kernel_id: str) -> None:
         self.file_path = os.path.abspath(file_path)
@@ -281,35 +356,54 @@ class RunStore(object):
         self.limit = output_limit()
         self._lock = threading.RLock()        # guards the fields below and every file write
         self._cond = threading.Condition(threading.Lock())
-        self._active = {}                     # type: Dict[str, Run]   begun, not finished
-        self._dirty = {}                      # type: Dict[str, Run]
-        self._spilled = {}                    # type: Dict[Tuple[str, int], int]  chars on disk
+        self._session = None                  # type: Optional[Session]  this kernel's session
+        self._active = {}                     # type: Dict[str, Run]      begun, not finished
+        self._session_of = {}                 # type: Dict[str, Session]  per active run
+        self._dirty = {}                      # type: Dict[str, Session]
+        self._spilled = {}                    # type: Dict[Tuple[str, int], Tuple[str, int]]
         self._last_write = 0.0
         self._write_took = 0.0
         self._writer = None                   # type: Optional[threading.Thread]
 
     # ---- paths
 
-    def path_of(self, run_id: str) -> str:
-        return os.path.join(self.dir, run_id + ".ipynb")
+    def path_of(self, session_id: str) -> str:
+        return os.path.join(self.dir, session_id + ".ipynb")
 
     def _ensure_dir(self) -> None:
         os.makedirs(self.dir, exist_ok=True)
 
+    # ---- sessions
+
+    def new_session(self) -> None:
+        """End this kernel's session: the next run opens a new record (kernel restart)."""
+        with self._lock:
+            self._session = None
+
     # ---- writing
 
     def begin(self, run: Run) -> None:
-        """Write the log now and add the run to index.json."""
+        """Add ``run`` to the session record, write it now and add the run to index.json."""
         with self._lock:
+            if self._session is None:
+                self._session = Session(run)
+            session = self._session
+            session.latest = run
+            session.active[run.run_id] = run
             self._active[run.run_id] = run
-            self._dirty.pop(run.run_id, None)
-            self._write(run)
-            self._index_put(_summary(to_notebook_meta(run)))
+            self._session_of[run.run_id] = session
+            with self._cond:
+                self._dirty.pop(session.session_id, None)
+            self._write(session)
+            self._index_put(_summary(to_notebook_meta(run), session.session_id))
 
     def update(self, run: Run) -> None:
-        """Mark ``run`` changed. The log is rewritten within ``WRITE_INTERVAL``, never more often."""
+        """Mark ``run`` changed. The record is rewritten within ``WRITE_INTERVAL``, never more often."""
+        session = self._session_of.get(run.run_id)
+        if session is None:
+            return
         with self._cond:
-            self._dirty[run.run_id] = run
+            self._dirty[session.session_id] = session
             if self._writer is None or not self._writer.is_alive():
                 self._writer = threading.Thread(target=self._write_loop,
                                                 name="darkpyonix-runlog", daemon=True)
@@ -317,15 +411,21 @@ class RunStore(object):
             self._cond.notify()
 
     def finish(self, run: Run) -> None:
-        """Write the final log now and update index.json."""
+        """Fold ``run`` into its session, write the record now and update index.json."""
         with self._lock:
-            with self._cond:
-                self._dirty.pop(run.run_id, None)
-            self._write(run)
+            session = self._session_of.pop(run.run_id, None)
+            if session is None:
+                return
+            for rec in list(run.cells):
+                session.cells[rec.index] = (rec, run.run_id)
+            session.active.pop(run.run_id, None)
+            summary = _summary(to_notebook_meta(run), session.session_id)
+            session.summaries[run.run_id] = summary
             self._active.pop(run.run_id, None)
-            for key in [k for k in self._spilled if k[0] == run.run_id]:
-                del self._spilled[key]
-            self._index_put(_summary(to_notebook_meta(run)))
+            with self._cond:
+                self._dirty.pop(session.session_id, None)
+            self._write(session)
+            self._index_put(summary)
 
     def flush(self) -> None:
         """Write every pending update now (e.g. before the kernel exits)."""
@@ -333,9 +433,8 @@ class RunStore(object):
             pending = list(self._dirty.values())
             self._dirty.clear()
         with self._lock:
-            for run in pending:
-                if run.run_id in self._active:
-                    self._write(run)
+            for session in pending:
+                self._write(session)
 
     def _write_loop(self) -> None:
         while True:
@@ -352,31 +451,33 @@ class RunStore(object):
                 pending = list(self._dirty.values())
                 self._dirty.clear()
             with self._lock:
-                for run in pending:
-                    if run.run_id not in self._active:
-                        continue          # finished (or never begun): finish() owns the file
+                for session in pending:
+                    if not session.active:
+                        continue          # finish() wrote the final record
                     try:
-                        self._write(run)
+                        self._write(session)
                     except RuntimeError:  # a container changed during the snapshot
                         with self._cond:
-                            self._dirty.setdefault(run.run_id, run)
+                            self._dirty.setdefault(session.session_id, session)
                     except OSError:
                         pass              # disk trouble: the next update retries
 
-    def _write(self, run: Run) -> None:
-        """Render and write ``run`` atomically, appending FR-R5 overflow first. Holds _lock."""
+    def _write(self, session: Session) -> None:
+        """Render and write ``session`` atomically, writing FR-R5 overflow first. Holds _lock."""
         self._last_write = time.monotonic()   # the schedule follows snapshots (FR-R2)
-        nb, spilled = _render(run, self.limit)
+        nb, spilled = _render(session, self.limit)
         self._ensure_dir()
-        for index, rest in spilled.items():
-            key = (run.run_id, index)
-            done = self._spilled.get(key, 0)
-            if len(rest) > done:
-                with open(os.path.join(self.dir, sidecar_name(run.run_id, index)),
+        for index, (run_id, rest) in spilled.items():
+            key = (session.session_id, index)
+            owner, done = self._spilled.get(key, (run_id, 0))
+            if owner != run_id:
+                done = 0                      # a re-run cell: its sidecar starts again
+            if len(rest) > done or owner != run_id:
+                with open(os.path.join(self.dir, sidecar_name(session.session_id, index)),
                           "a" if done else "w", encoding="utf-8", newline="") as f:
                     f.write(rest[done:])
-                self._spilled[key] = len(rest)
-        _write_atomic(self.path_of(run.run_id), _dumps(nb))
+                self._spilled[key] = (run_id, len(rest))
+        _write_atomic(self.path_of(session.session_id), _dumps(nb))
         self._write_took = time.monotonic() - self._last_write
 
     # ---- index.json
@@ -384,17 +485,28 @@ class RunStore(object):
     def _index_path(self) -> str:
         return os.path.join(self.dir, INDEX_NAME)
 
-    def _log_ids(self) -> List[str]:
+    def _record_ids(self) -> List[str]:
         try:
             names = os.listdir(self.dir)
         except OSError:
             return []
         return [n[:-6] for n in names if n.endswith(".ipynb") and _RUN_ID_RE.match(n[:-6])]
 
+    def _load_record(self, session_id: str) -> Dict[str, Any]:
+        """A record from disk, migrated once if it predates sessions (FR-R1)."""
+        path = self.path_of(session_id)
+        nb = _read_json(path)
+        if _migrate(nb):
+            try:
+                _write_atomic(path, _dumps(nb))
+            except OSError:
+                pass
+        return nb
+
     def _index_load(self) -> List[Dict[str, Any]]:
-        """Summaries newest first; rebuilt from the logs if index.json is missing, corrupt or
-        does not list exactly the logs on disk."""
-        ids = set(self._log_ids())
+        """Summaries newest first; rebuilt from the records if index.json is missing, corrupt
+        or does not list exactly the records on disk."""
+        ids = set(self._record_ids())
         runs = None  # type: Optional[List[Dict[str, Any]]]
         try:
             data = _read_json(self._index_path())
@@ -402,19 +514,18 @@ class RunStore(object):
                 runs = [r for r in data["runs"] if isinstance(r, dict) and r.get("run_id")]
         except (OSError, ValueError):
             runs = None
-        if runs is not None and set(r["run_id"] for r in runs) == ids:
+        if (runs is not None and all(r.get("session_id") for r in runs)
+                and set(r["session_id"] for r in runs) == ids):
             return sorted(runs, key=_sort_key, reverse=True)
-        known = dict((r["run_id"], r) for r in (runs or []) if r["run_id"] in ids)
         rebuilt = []
-        for run_id in ids:
-            if run_id in known:
-                rebuilt.append(known[run_id])
-                continue
+        for session_id in ids:
             try:
-                meta = _read_json(self.path_of(run_id))["metadata"]["darkpyonix"]
-            except (OSError, ValueError, KeyError, TypeError):
+                meta = self._load_record(session_id)["metadata"]["darkpyonix"]
+                listed = [dict(r, session_id=session_id) for r in meta.get("runs") or []
+                          if isinstance(r, dict) and r.get("run_id")]
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 continue
-            rebuilt.append(_summary(meta))
+            rebuilt.extend(listed)
         rebuilt.sort(key=_sort_key, reverse=True)
         if ids:
             try:
@@ -437,13 +548,13 @@ class RunStore(object):
     # ---- reading
 
     def list(self, limit: int = 20) -> List[Dict[str, Any]]:
-        """RunSummary dicts newest first, each with the absolute ``path`` of its log."""
+        """RunSummary dicts newest first, each with the absolute ``path`` of its record."""
         with self._lock:
             runs = self._index_load()
         out = []
         for r in runs[:max(0, int(limit))]:
             s = copy.deepcopy(r)
-            s["path"] = self.path_of(s["run_id"])
+            s["path"] = self.path_of(s["session_id"])
             out.append(s)
         return out
 
@@ -457,41 +568,50 @@ class RunStore(object):
         return max(pool, key=lambda r: (r.started_at or "", r.run_id))
 
     def get(self, ref: str) -> Dict[str, Any]:
-        """The run log notebook for a run id, ``"latest"`` (newest finished) or ``"current"``."""
+        """The session record read as one run: a run id, ``"latest"`` (newest finished) or
+        ``"current"`` (FR-R1)."""
         if ref == "current":
             run = self.current_run()
             if run is None:
                 raise DKPError("not_found", "no run is in progress")
-            with self._lock:
-                return _render(run, self.limit)[0]
-        if ref == "latest":
+            ref = run.run_id
+        elif ref == "latest":
             for s in self.list(limit=1 << 30):
                 if s.get("status") not in UNFINISHED:
                     return self.get(s["run_id"])
             raise DKPError("not_found", "no finished run")
         if not isinstance(ref, str) or not _RUN_ID_RE.match(ref):
             raise DKPError("not_found", "no run %r" % (ref,))
-        run = self._active.get(ref)
-        if run is not None:
-            with self._lock:
-                return _render(run, self.limit)[0]
-        try:
-            return _read_json(self.path_of(ref))
-        except FileNotFoundError:
-            raise DKPError("not_found", "no run %r" % (ref,))
-        except (OSError, ValueError) as e:
-            raise DKPError("internal", "cannot read run %s: %s" % (ref, e))
+        with self._lock:
+            session = self._session
+            if session is not None and (ref in session.active or ref in session.summaries):
+                nb = _render(session, self.limit)[0]
+                summary = next(r for r in nb["metadata"]["darkpyonix"]["runs"]
+                               if r["run_id"] == ref)
+                return _view_of(nb, summary)
+            summary = next((r for r in self._index_load() if r.get("run_id") == ref), None)
+            if summary is None:
+                raise DKPError("not_found", "no run %r" % (ref,))
+            try:
+                nb = self._load_record(summary["session_id"])
+            except FileNotFoundError:
+                raise DKPError("not_found", "no run %r" % (ref,))
+            except (OSError, ValueError) as e:
+                raise DKPError("internal", "cannot read run %s: %s" % (ref, e))
+        runs_in = nb.get("metadata", {}).get("darkpyonix", {}).get("runs") or []
+        summary = next((r for r in runs_in if r.get("run_id") == ref), summary)
+        return _view_of(nb, summary)
 
     # ---- recovery (FR-R2)
 
     def recover_crashed(self) -> List[str]:
-        """Mark logs left ``running``/``queued`` by a dead kernel as ``crashed``.
+        """Mark records and runs left ``running``/``queued`` by a dead kernel as ``crashed``.
 
         Runs this process has begun and not finished are left alone. ``ended_at`` is set to
-        the log's last modification time (the last moment the old kernel wrote it). Stale
+        the record's last modification time (the last moment the old kernel wrote it). Stale
         temporary files from interrupted atomic writes are removed. Returns the run ids.
         """
-        crashed = []
+        crashed = []  # type: List[str]
         with self._lock:
             try:
                 names = os.listdir(self.dir)
@@ -504,26 +624,36 @@ class RunStore(object):
                     except OSError:
                         pass
             runs = self._index_load()
-            for s in runs:
-                run_id = s.get("run_id")
-                if s.get("status") not in UNFINISHED or run_id in self._active:
-                    continue
-                path = self.path_of(run_id)
+            mine = self._session.session_id if self._session is not None else None
+            sessions = set(s["session_id"] for s in runs
+                           if s.get("status") in UNFINISHED and s.get("run_id") not in self._active
+                           and s.get("session_id") != mine)
+            fixed = {}  # type: Dict[str, Dict[str, Any]]
+            for session_id in sessions:
+                path = self.path_of(session_id)
                 try:
-                    nb = _read_json(path)
+                    nb = self._load_record(session_id)
                     meta = nb["metadata"]["darkpyonix"]
-                    mtime = os.stat(path).st_mtime
+                    ended = _iso_from_epoch(os.stat(path).st_mtime)
                 except (OSError, ValueError, KeyError, TypeError):
                     continue
-                if meta.get("status") in UNFINISHED:
-                    meta["status"] = "crashed"
-                    if not meta.get("ended_at"):
-                        meta["ended_at"] = _iso_from_epoch(mtime)
-                    _write_atomic(path, _dumps(nb))
-                s.clear()
-                s.update(_summary(meta))
-                crashed.append(run_id)
-            if crashed:
+                for entry in [meta] + [r for r in meta.get("runs") or [] if isinstance(r, dict)]:
+                    if entry.get("status") in UNFINISHED:
+                        entry["status"] = "crashed"
+                        if not entry.get("ended_at"):
+                            entry["ended_at"] = ended
+                for r in meta.get("runs") or []:
+                    if isinstance(r, dict) and r.get("run_id"):
+                        r["duration"] = _duration(r.get("started_at"), r.get("ended_at"))
+                        fixed[r["run_id"]] = dict(r, session_id=session_id)
+                _write_atomic(path, _dumps(nb))
+            for s in runs:
+                new = fixed.get(s.get("run_id"))
+                if new is not None and s.get("status") in UNFINISHED:
+                    s.clear()
+                    s.update(new)
+                    crashed.append(new["run_id"])
+            if fixed:
                 runs.sort(key=_sort_key, reverse=True)
                 self._index_save(runs)
         return crashed
@@ -652,7 +782,7 @@ class RunLog(LogDict):
 
     @property
     def path(self) -> str:
-        """Absolute path of this run's ``.ipynb`` log."""
+        """Absolute path of the session record ``.ipynb`` that holds this run."""
         return self._path
 
     @property
@@ -700,7 +830,7 @@ class RunsMagic(object):
 
     def _log(self, notebook: Dict[str, Any]) -> RunLog:
         meta = (notebook.get("metadata") or {}).get("darkpyonix") or {}
-        return RunLog(notebook, self._store.path_of(str(meta.get("run_id"))))
+        return RunLog(notebook, self._store.path_of(str(meta.get("session_id"))))
 
     @property
     def current(self) -> Optional[RunLog]:

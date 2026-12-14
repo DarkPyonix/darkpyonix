@@ -74,8 +74,8 @@ info:
     marked `deprecated: true`.
 
     **Planned paths.** A path item with `x-planned: true` is agreed in the SPEC but not yet
-    served by the Worker (hosted notebooks, FR-H14..H19); the OpenAPI test skips it until the
-    flag is removed. `/link`, `/s/{share_id}`, `/ash/` and the Flathub file are still served by
+    served by the Worker; the OpenAPI test skips it until the flag is removed. No path carries
+    the flag now: hosted notebooks (FR-H14..H19) are served. `/link`, `/s/{share_id}`, `/ash/` and the Flathub file are still served by
     the Worker and stay as `deprecated: true` until the front (FR-H12) replaces them.
 
     **Errors.** Error bodies are `Error` objects. Every 401 carries a `code`:
@@ -1152,7 +1152,7 @@ paths:
         A session or a `main_server`/`computer` device token of the owning account.
         `source` is the notebook file as it is on disk (UTF-8, no NUL, file name ending in
         `.py` or `.pynb`). `run` is optional: one run record from
-        `__runs__/<file>/<run_id>.ipynb` (nbformat 4; outputs of type `stream`,
+        `__runs__/<file>/<session_id>.ipynb`, one kernel session's record (nbformat 4; outputs of type `stream`,
         `display_data`, `execute_result` or `error`). Sidecar logs are not uploaded. The new
         number is the notebook's highest number so far plus one, assigned atomically.
       requestBody:

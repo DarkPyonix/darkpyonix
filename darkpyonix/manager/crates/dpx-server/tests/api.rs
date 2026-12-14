@@ -238,7 +238,8 @@ async fn test_fr_m1_runs_namespace_document_restart_shutdown() {
     let sum = a.get(&format!("{base}/runs/{run_id}?format=summary")).await;
     assert_eq!(sum.body["status"], "ok");
     assert_eq!(sum.body["duration"], 2.0);
-    assert!(sum.body["path"].as_str().unwrap().ends_with(&format!("__runs__/train.py/{run_id}.ipynb")));
+    assert_eq!(sum.body["session_id"], common::FAKE_SESSION_ID);
+    assert!(sum.body["path"].as_str().unwrap().ends_with(&format!("__runs__/train.py/{}.ipynb", common::FAKE_SESSION_ID)));
     a.get(&format!("{base}/runs/current")).await.error(404, "not_found");
     a.get(&format!("{base}/runs/20990101-000000-0000")).await.error(404, "not_found");
     a.get(&format!("{base}/runs/nope")).await.error(404, "not_found");
@@ -472,6 +473,16 @@ async fn test_fr_a3_user_permission_names_the_needed_capability() {
     let c = a.post(&format!("{b}/shares"), json!({"capabilities": ["read"]})).await;
     let v = s.with_token(c.body["token"].as_str().unwrap());
     v.post(&format!("{b}/runs"), json!({"mode": "all", "user_permission": "execute"})).await.error(403, "forbidden");
+}
+
+#[tokio::test]
+async fn test_fr_a3_interrupt_with_a_wrong_user_permission_is_bad_request() {
+    let s = TestServer::start(Mode::Dedicated).await;
+    let (kid, _) = s.kernel("train.py");
+    let a = s.admin();
+    let b = format!("/api/kernels/{kid}");
+    assert_eq!(a.post(&format!("{b}/interrupt?user_permission=execute"), json!({})).await.status, 200);
+    a.post(&format!("{b}/interrupt?user_permission=viewer3"), json!({})).await.error(400, "bad_request");
 }
 
 #[tokio::test]
