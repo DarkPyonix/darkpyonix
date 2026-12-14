@@ -163,16 +163,26 @@ Never introduce anything that violates these. If a task seems to require it, sto
   remote keeps only `main`, `develop` and `release` as long-lived branches.
 - Work branches are named `feat/<topic>`, made off `develop` in a worktree under
   `.claude/worktrees/<name>/`.
-- **A branch is deleted the moment it is done** (owner, 2026-12-14, after finding 148 branches
-  in the Ember repository): merge with `gh pr merge --delete-branch`, then remove the local
-  branch and its worktree. A closed (unmerged) PR's branch, a CI, train or probe branch whose run
-  has ended, and a branch on a fork used only to run CI are deleted the same day. Nothing waits
-  for a periodic cleanup.
-- Before deleting a branch whose commits are not in `develop`, tag it `archive/<name>` and verify
-  the tag equals the branch head (`git rev-parse archive/<name>` = `git rev-parse
-  origin/<branch>`).
-- The leader's hourly check counts the remote branches of every managed repository; a branch
-  with no open PR that is older than a day is a finding, fixed in that check.
+- **A branch lives until its work is done, and is deleted in the same step** (owner,
+  2026-12-14, after finding 148 branches in the Ember repository: "합쳐지면 바로 바로
+  지우라고 했지?"; same rule as thisisthepy's repositories). Only `main`, `develop` and
+  `release` are standing branches.
+  - Merge with `gh pr merge --delete-branch`. In the same step remove the local branch, its
+    worktree and every build output made for it (its `target/`, `build/`, scratch folder).
+    Work is not finished while any of these remain.
+  - A pull request closed without merging: its branch is deleted when it is closed, with the
+    reason in a closing comment (superseded by #N, landed through #N, decided against).
+  - A CI, train or probe branch, here or on a fork used only to run CI, is deleted as soon as
+    its run has been read.
+  - No archive tags for deleted branches. A closed pull request keeps its commits on GitHub.
+- **No work branch is left behind** (owner, 2026-12-14: "담당이 바뀌거나 사용 상한으로
+  멈추면서 중간에 손을 놓은 경우는 발생해서는 안되는거야"). Every pushed work branch has an
+  open pull request (a draft while unfinished) that says what is done and what is left. When a
+  worker stops, runs out of budget or hands the work to someone else, the pull request is updated
+  with that state and the next owner named, in the same step. Splitting work into several
+  branches that are then folded into one is not done; when it happens, the folded branches are
+  deleted when the combined pull request opens. A branch older than a day with no pull request
+  is a finding the leader's hourly check fixes: landed, given its pull request, or deleted.
 - **Push right after every commit.** Never push to `main` directly. Force-push only with the
   user's confirmation.
 - **Outside repositories need the owner's approval.** No issue, comment, pull request or fork on
