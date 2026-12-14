@@ -163,10 +163,16 @@ Never introduce anything that violates these. If a task seems to require it, sto
   remote keeps only `main`, `develop` and `release` as long-lived branches.
 - Work branches are named `feat/<topic>`, made off `develop` in a worktree under
   `.claude/worktrees/<name>/`.
-- Merge with `gh pr merge --delete-branch`, then remove the local branch and its worktree.
-- Merged branches are deleted periodically. A branch whose history is worth keeping gets an
-  `archive/<name>` tag first; verify the tag equals the branch head
-  (`git rev-parse archive/<name>` = `git rev-parse origin/<branch>`) before deleting it.
+- **A branch is deleted the moment it is done** (owner, 2026-12-14, after finding 148 branches
+  in the Ember repository): merge with `gh pr merge --delete-branch`, then remove the local
+  branch and its worktree. A closed (unmerged) PR's branch, a CI, train or probe branch whose run
+  has ended, and a branch on a fork used only to run CI are deleted the same day. Nothing waits
+  for a periodic cleanup.
+- Before deleting a branch whose commits are not in `develop`, tag it `archive/<name>` and verify
+  the tag equals the branch head (`git rev-parse archive/<name>` = `git rev-parse
+  origin/<branch>`).
+- The leader's hourly check counts the remote branches of every managed repository; a branch
+  with no open PR that is older than a day is a finding, fixed in that check.
 - **Push right after every commit.** Never push to `main` directly. Force-push only with the
   user's confirmation.
 - **Outside repositories need the owner's approval.** No issue, comment, pull request or fork on
