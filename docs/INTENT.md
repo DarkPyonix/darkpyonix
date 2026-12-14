@@ -75,7 +75,7 @@ DarkPyonix 전체는 **에이전트 대화가 먼저이고, 필요할 때 코딩
 
 ### D6. 짧은 요청은 매니저가 DKP/1로 보내고, 오래 열린 스트림은 소켓째 커널에 넘깁니다
 
-사용자 설계를 되살립니다. 2025 SPEC은 커널이 "커널 매니저로부터 클라이언트 소켓 파일 디스크립터를 받아 클라이언트와 직접 소통"한다고 적었고, 2025 PoC(`manager/direct_stream.py`, `manager/fd_pass.py`, `kernel/entry.py`, 태그 `archive/pre-restructure`의 `legacy/poc-2025/`)가 POSIX `SCM_RIGHTS`와 Windows `socket.share`로 그것을 시험했습니다. 사용자 결정(2026-10-03): "스트림만 넘김".
+사용자 설계를 되살립니다. 2025 SPEC은 커널이 "커널 매니저로부터 클라이언트 소켓 파일 디스크립터를 받아 클라이언트와 직접 소통"한다고 적었고, 2025 PoC(`manager/direct_stream.py`, `manager/fd_pass.py`, `kernel/entry.py`, 커밋 `ad6c81ce50`의 `legacy/poc-2025/`)가 POSIX `SCM_RIGHTS`와 Windows `socket.share`로 그것을 시험했습니다. 사용자 결정(2026-10-03): "스트림만 넘김".
 
 - **매니저가 먼저 인증하고 권한을 검사합니다.** 통과한 연결 중 오래 열린 스트림만 커널에 넘깁니다. 이벤트 스트림(SSE), 2025 WebSocket 동기화, 실행 대기 롱폴링(SPEC FR-S7)입니다. 넘긴 뒤에는 커널이 그 연결에 직접 응답을 쓰고, 매니저는 연결에서 빠집니다.
 - **짧은 REST 호출은 매니저에 남습니다.** 실행, 인터럽트, 상태, 네임스페이스, 재시작, 종료, 셀 편집과 잠금은 매니저가 받아 DKP/1 요청으로 커널에 보냅니다. 응답이 곧 끝나므로 넘길 이유가 없습니다.
