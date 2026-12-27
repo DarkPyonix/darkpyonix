@@ -1761,7 +1761,9 @@ paths:
 
         issues a ticket. `GET <path>?dpx-ticket=<ticket>` answers `302` to the same path without the
 
-        query and sets the `dpx-editor` cookie (`HttpOnly`, `SameSite=Strict`, `Path=<path>`). An unused
+        query and sets the `dpx-editor-<port>` cookie (`HttpOnly`, `SameSite=Strict`, `Path=<path>`), named
+
+        after the port in `Host` (`dpx-editor` when it has none). An unused
 
         ticket lasts 5 minutes, a used one 12 hours after its last use; `stop` and a manager restart
 
