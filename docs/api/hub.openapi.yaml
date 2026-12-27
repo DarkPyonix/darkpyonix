@@ -361,7 +361,7 @@ paths:
         "400":
           description: Malformed endpoint id, name or role.
         "409":
-          description: This endpoint id is registered, or was removed and its owner has not re-admitted it (FR-H11).
+          description: The endpoint id is registered now. A removed key may ask (FR-H11).
         "429":
           description: Too many link requests from this address.
         "503":
@@ -543,7 +543,7 @@ paths:
         "404":
           description: Unknown, decided or expired code.
         "409":
-          description: "`code` `main_server_exists`: approving a `main_server` link without `replace` while the account has a main server. `code` `replace_mismatch`: `replace` is not the account's current main server."
+          description: "`code` `main_server_exists`: approving a `main_server` link without `replace` while the account has a main server. `code` `replace_mismatch`: `replace` is not the account's current main server. `code` `readmit_required`: this account removed the key and has not re-admitted it (`POST /devices/{endpoint_id}/readmit`, FR-H11)."
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -679,9 +679,10 @@ paths:
       summary: Let a removed key join again through a device link (FR-H11, provisional)
       description: |
         A signed-in browser session of the account the device was removed from; device
-        tokens (even the main server's) get 403. For 15 minutes the key may start a device
-        link; that link must also be approved by a session of this account. Claiming it
-        restores the device with new tokens.
+        tokens (even the main server's) get 403. For 15 minutes a session of this account may
+        approve a device link of the key. Claiming it restores the device with new tokens.
+        Only the account that removed a key keeps it out: another account approves it like
+        any new device, without this call.
       security:
         - session: []
       responses:
@@ -694,7 +695,7 @@ paths:
                 required: [endpoint_id, expires_at]
                 properties:
                   endpoint_id: {type: string}
-                  expires_at: {type: integer, description: Unix seconds; start the device link before this.}
+                  expires_at: {type: integer, description: Unix seconds; approve the device link before this.}
         "401":
           description: No valid session or device token.
         "403":
@@ -1534,7 +1535,7 @@ components:
         code:
           type: string
           description: Machine-readable, where documented. Every 401 has one.
-          enum: [invalid_credentials, device_removed, main_server_exists, replace_mismatch, quota_exceeded, share_not_in_account]
+          enum: [invalid_credentials, device_removed, main_server_exists, replace_mismatch, readmit_required, quota_exceeded, share_not_in_account]
     Device:
       type: object
       required: [endpoint_id, name, role, created_at, last_seen, online, app]
