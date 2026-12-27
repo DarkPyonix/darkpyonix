@@ -167,10 +167,12 @@ describe("device links", () => {
     const token = await linkDevice(deps, { cookie }, device);
     expect((await call(deps, "DELETE", `/devices/${device.endpointId}`, { cookie })).status).toBe(204);
     expect((await call(deps, "GET", "/devices", { token })).status).toBe(401);
-    // Removed keys are not reused.
-    expect(
-      (await call(deps, "POST", "/device-links", { json: { endpoint_id: device.endpointId, name: "again", role: "computer" } })).status,
-    ).toBe(409);
+    // The key may ask again, but the account that removed it re-admits it first (FR-H11).
+    const again = await startLink(deps, device.endpointId);
+    const back = await call(deps, "POST", `/link-codes/${again.user_code}`, { cookie, json: { approve: true } });
+    expect(back.status).toBe(409);
+    expect(((await back.json()) as { code: string }).code).toBe("readmit_required");
+    expect((await call(deps, "GET", "/devices", { token })).status).toBe(401);
     await Promise.all(deps.pending);
   });
 
@@ -669,7 +671,12 @@ describe("re-admitting removed keys (FR-H11)", () => {
       expect((await call(deps, "DELETE", `/devices/${device.endpointId}`, { cookie: first })).status).toBe(204);
       await linkDevice(deps, { cookie: second }, device);
     };
-    const watched = await call(deps, "GET", `/pkarr/watch?keys=${device.z32}&since=0&wait=30`, { token });
+    const watched = await call(deps, "GET", `/pkarr/watch?keys=${device.z32}&since=0&wait=25`, { token });
     expect(watched.status).toBe(401);
+    expect(((await watched.json()) as { code: string }).code).toBe("device_removed");
+    // The token of the first account stays dead after the key lives in the second one.
+    expect(move).toBeNull();
+    expect(await deviceIds(deps, second)).toEqual([device.endpointId]);
+    expect((await call(deps, "GET", "/devices", { token })).status).toBe(401);
   });
 });
