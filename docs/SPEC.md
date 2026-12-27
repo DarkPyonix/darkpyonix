@@ -692,7 +692,7 @@ INTENT D17. 2025 상세 페이지의 `/kernels/{kernel_id}/tokens/…`는 그 �
 
 ### FR-S5 디스크 파일과의 동기화 — `Done`
 - 클라이언트 편집은 300ms 디바운스 뒤 파일에 원자적으로 저장합니다(FORMAT 직렬화, 손대지 않은 셀은 바이트 그대로).
-- 바깥에서 파일이 바뀌면(에이전트의 Edit 도구, `git checkout`, 다른 편집기) 커널이 1초 안에 알아채고 다시 파싱합니다. 파일이 0.1초 동안 그대로일 때만 읽습니다 [provisional]. 파일을 제자리에서 쓰는 프로그램은 먼저 파일을 비우므로, 그 사이를 읽으면 셀이 모두 지워진 것으로 보이고 셀 ID와 아직 저장하지 않은 편집을 잃기 때문입니다(#203). 그동안 커널도 그 파일에 저장하지 않습니다. 실행 바로 앞의 저장은 기다리지 않습니다. 셀을 `cell_id` → `source_sha256` → 순서로 맞추고 `doc.reloaded` 이벤트를 보냅니다.
+- 바깥에서 파일이 바뀌면(에이전트의 Edit 도구, `git checkout`, 다른 편집기) 커널이 1초 안에 알아채고 다시 파싱합니다. 파일이 0.1초 동안 그대로일 때만 읽습니다 [leader 승인] (darkpyonix leader, 2026-12-28, #203). 파일을 제자리에서 쓰는 프로그램은 먼저 파일을 비우므로, 그 사이를 읽으면 셀이 모두 지워진 것으로 보이고 셀 ID와 아직 저장하지 않은 편집을 잃기 때문입니다(#203). 그동안 커널도 그 파일에 저장하지 않습니다. 실행 바로 앞의 저장은 기다리지 않습니다. 셀을 `cell_id` → `source_sha256` → 순서로 맞추고 `doc.reloaded` 이벤트를 보냅니다.
 - 그때 잠긴 셀이 바깥에서도 바뀌었으면, 잠근 쪽의 내용을 지우지 않습니다. 그 셀을 `conflict`로 표시하고 두 버전을 모두 이벤트에 담습니다. 잠근 클라이언트가 해제하거나 다시 수정하면 충돌이 풀립니다.
 - 수용 기준: 커널이 붙어 있는 동안 파일을 밖에서 고치면 모든 클라이언트에 반영됩니다. 클라이언트 편집이 파일에 저장되고, 고치지 않은 셀의 바이트는 그대로입니다.
 - 테스트: `test_fr_s5_external_edit_reloads_and_locked_cell_conflicts`, `test_fr_s5_a_file_still_being_written_is_not_reloaded_or_overwritten`, `test_fr_s5_client_edit_is_saved_byte_exact`, `test_fr_s1_s2_s3_s5_s8_two_clients_edit_converge_save_and_run`
