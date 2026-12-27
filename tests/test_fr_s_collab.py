@@ -15,7 +15,7 @@ import pytest
 from darkpyonix import format as dpformat
 from darkpyonix import _protocol as p
 from darkpyonix._client import KernelClient
-from darkpyonix._collab import DocumentState
+from darkpyonix._collab import SETTLE_SECONDS, DocumentState
 from darkpyonix._events import EventLog
 from darkpyonix._server import ControlServer
 
@@ -95,6 +95,14 @@ def external_write(path, text):
     before = os.stat(path)
     write_file(path, text)
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 2 * 10 ** 9))
+
+
+def look(ds, clock):
+    """The poll that sees a change, and the look that finds the file has stopped changing."""
+    clock.advance(1)
+    ds.tick()
+    clock.advance(SETTLE_SECONDS)
+    ds.tick()
 
 
 def read_file(path):
@@ -741,8 +749,7 @@ def test_fr_s5_external_edit_reloads_and_locked_cell_conflicts(nb):
         "# %% [code]\nnew = True\n"
     )
     external_write(nb, disk)
-    clock.advance(0.6)
-    ds.tick()
+    look(ds, clock)
 
     assert rec.types()[:2] == ["doc.reloaded", "doc.conflict"]
     reloaded = rec.of("doc.reloaded")[0]
@@ -788,8 +795,7 @@ def test_fr_s5_external_edit_reloads_and_locked_cell_conflicts(nb):
     # Unlock without a source also resolves a conflict, keeping the holder's content.
     current = read_file(nb)
     external_write(nb, current.replace("merged", "disk2"))
-    clock.advance(1)
-    ds.tick()
+    look(ds, clock)
     assert by_id(ds.snapshot({}), c2)["conflict"] == {
         "disk_source": "darkpyonix.markdown('disk2')\n\n"}
     ds.unlock({"client": A, "cell_id": c2})
@@ -800,10 +806,42 @@ def test_fr_s5_external_edit_reloads_and_locked_cell_conflicts(nb):
     # A plain external edit of an unlocked cell just reloads.
     rec.clear()
     external_write(nb, read_file(nb).replace("x = 101", "x = 102"))
-    clock.advance(1)
-    ds.tick()
+    look(ds, clock)
     assert rec.types() == ["doc.reloaded"]
     assert by_id(ds.snapshot({}), c1)["source"] == "x = 102\n\n"
+
+
+def test_fr_s5_a_file_still_being_written_is_not_reloaded_or_overwritten(nb):
+    clock = FakeClock()
+    ds, rec = make(nb, clock)
+    before = ids(ds)
+    c1 = before[1]
+    text = read_file(nb)
+    rec.clear()
+
+    # Another editor writes in place: the file is empty, then half written, then complete.
+    # Meanwhile a client edit falls due.
+    external_write(nb, "")
+    ds.cell_update({"client": A, "cell_id": c1, "base_version": 1, "source": "x = 55\n\n"})
+    clock.advance(1)
+    ds.tick()
+    external_write(nb, text[:len(text) // 2])
+    clock.advance(SETTLE_SECONDS)
+    ds.tick()
+    assert "doc.reloaded" not in rec.types()
+    assert ids(ds) == before
+    assert read_file(nb) == text[:len(text) // 2], "nothing is written over the other editor"
+
+    external_write(nb, text)
+    clock.advance(SETTLE_SECONDS)
+    ds.tick()
+    clock.advance(SETTLE_SECONDS)
+    ds.tick()
+    assert "doc.reloaded" not in rec.types(), "the content is the one already known"
+    clock.advance(1)
+    ds.tick()
+    assert ids(ds) == before
+    assert "x = 55\n\n" in read_file(nb), "the edit that waited is saved"
 
 
 # ------------------------------------------------------------------ FR-S8
