@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 import { toHex, utf8 } from "../src/util";
-import { call, irohRecord, linkDevice, makeDeps, newDevice, signIn } from "./helpers";
+import { call, irohRecord, linkDevice, linkDeviceTokens, makeDeps, newDevice, signIn } from "./helpers";
 
 async function startLink(deps: ReturnType<typeof makeDeps>, endpointId: string, role = "computer") {
   const response = await call(deps, "POST", "/device-links", { json: { endpoint_id: endpointId, name: "box", role } });
@@ -432,7 +432,10 @@ describe("re-admitting removed keys (FR-H11)", () => {
     const deps = makeDeps();
     const { cookie, main, device, oldToken } = await removed(deps, 18);
     const ask = () => call(deps, "POST", "/device-links", { json: { endpoint_id: device.endpointId, name: "mac mini", role: "computer" } });
-    expect((await ask()).status).toBe(409);
+    const early = (await (await ask()).json()) as { user_code: string };
+    const refused = await call(deps, "POST", `/link-codes/${early.user_code}`, { cookie, json: { approve: true } });
+    expect(refused.status).toBe(409);
+    expect(((await refused.json()) as { code: string }).code).toBe("readmit_required");
     expect((await call(deps, "POST", `/devices/${device.endpointId}/readmit`, { token: main })).status).toBe(403);
     const opened = await call(deps, "POST", `/devices/${device.endpointId}/readmit`, { cookie });
     expect(opened.status).toBe(200);
@@ -442,8 +445,6 @@ describe("re-admitting removed keys (FR-H11)", () => {
     const link = (await created.json()) as { link_id: string; user_code: string; challenge: string };
     // Even for a computer link, only a session approves a re-admitted key.
     expect((await call(deps, "POST", `/link-codes/${link.user_code}`, { token: main, json: { approve: true } })).status).toBe(403);
-    const stranger = await signIn(deps, { id: 19, login: "stranger" });
-    expect((await call(deps, "POST", `/link-codes/${link.user_code}`, { cookie: stranger, json: { approve: true } })).status).toBe(403);
     expect((await call(deps, "POST", `/link-codes/${link.user_code}`, { cookie, json: { approve: true } })).status).toBe(204);
     const signature = toHex(await device.sign(utf8(`darkpyonix-hub/v2/link\n${link.link_id}\n${link.challenge}`)));
     const claimed = await call(deps, "POST", `/device-links/${link.link_id}/token`, { json: { signature } });
@@ -463,8 +464,10 @@ describe("re-admitting removed keys (FR-H11)", () => {
     const { cookie, device } = await removed(deps, 20);
     expect((await call(deps, "POST", `/devices/${device.endpointId}/readmit`, { cookie })).status).toBe(200);
     now += 901_000;
-    const late = await call(deps, "POST", "/device-links", { json: { endpoint_id: device.endpointId, name: "x", role: "computer" } });
+    const link = await startLink(deps, device.endpointId);
+    const late = await call(deps, "POST", `/link-codes/${link.user_code}`, { cookie, json: { approve: true } });
     expect(late.status).toBe(409);
+    expect(((await late.json()) as { code: string }).code).toBe("readmit_required");
   });
 
   type Removed = {
@@ -554,5 +557,119 @@ describe("re-admitting removed keys (FR-H11)", () => {
     expect(list.devices.filter((d) => d.role === "main_server").map((d) => d.endpoint_id)).toEqual([device.endpointId]);
     const names = (await (await call(deps, "GET", "/names", { cookie })).json()) as { names: { name: string; endpoint_id: string }[] };
     expect(names.names).toEqual([expect.objectContaining({ name: "homebase", endpoint_id: device.endpointId })]);
+  });
+
+  const deviceIds = async (deps: ReturnType<typeof makeDeps>, cookie: string) =>
+    ((await (await call(deps, "GET", "/devices", { cookie })).json()) as { devices: { endpoint_id: string }[] }).devices.map((d) => d.endpoint_id);
+  const claim = async (deps: ReturnType<typeof makeDeps>, device: Awaited<ReturnType<typeof newDevice>>, link: { link_id: string; challenge: string }) => {
+    const signature = toHex(await device.sign(utf8(`darkpyonix-hub/v2/link\n${link.link_id}\n${link.challenge}`)));
+    return call(deps, "POST", `/device-links/${link.link_id}/token`, { json: { signature } });
+  };
+
+  it("test_fr_h11_a_removed_key_joins_another_account_with_nothing_of_the_old_one", async () => {
+    let now = Date.now();
+    const deps = makeDeps({ nowMs: () => now });
+    const seller = await signIn(deps, { id: 70, login: "seller" });
+    const device = await newDevice();
+    const { device_token: oldToken, resolve_token: oldResolve } = await linkDeviceTokens(deps, { cookie: seller }, device, "main_server", "their server");
+    expect((await call(deps, "PUT", "/names/oldhome", { token: oldToken })).status).toBe(201);
+    const share = "s_0123456789abcdef";
+    expect((await call(deps, "POST", "/shares", { token: oldToken, json: { share_id: share } })).status).toBe(201);
+    const record = await irohRecord(device, "https://relay.example/", ["192.0.2.1:1234"], 5n);
+    expect((await call(deps, "PUT", `/pkarr/${device.z32}`, { body: record })).status).toBe(204);
+    expect((await call(deps, "DELETE", `/devices/${device.endpointId}`, { token: oldToken })).status).toBe(204);
+
+    now += 10_000;
+    const buyer = await signIn(deps, { id: 71, login: "buyer" });
+    const link = await startLink(deps, device.endpointId, "main_server");
+    // The new account learns nothing of the old one before it approves.
+    const shown = await (await call(deps, "GET", `/link-codes/${link.user_code}`, { cookie: buyer })).text();
+    expect(shown).not.toContain("their server");
+    // Both are needed: the approval alone does not let another key's holder claim it.
+    expect((await call(deps, "POST", `/link-codes/${link.user_code}`, { cookie: buyer, json: { approve: true } })).status).toBe(204);
+    expect((await claim(deps, { ...(await newDevice()), endpointId: device.endpointId }, link)).status).toBe(400);
+    const claimed = await claim(deps, device, link);
+    expect(claimed.status).toBe(201);
+    const { device: joined, device_token: token } = (await claimed.json()) as {
+      device: { name: string; app: unknown; created_at: number };
+      device_token: string;
+    };
+    expect(joined).toMatchObject({ name: "box", app: null, created_at: Math.floor(now / 1000) });
+
+    expect(await deviceIds(deps, buyer)).toEqual([device.endpointId]);
+    expect(await deviceIds(deps, seller)).toEqual([]);
+    for (const cookie of [buyer, seller]) {
+      expect(((await (await call(deps, "GET", "/names", { cookie })).json()) as { names: unknown[] }).names).toEqual([]);
+    }
+    expect((await call(deps, "GET", `/shares/${share}`, { token })).status).toBe(404);
+    expect((await call(deps, "GET", `/pkarr/${device.z32}`, { token })).status).toBe(404);
+    for (const old of [oldToken, oldResolve]) {
+      expect((await call(deps, "GET", "/devices", { token: old })).status).toBe(401);
+      expect((await call(deps, "GET", `/pkarr/${device.z32}?token=${old}`)).status).toBe(401);
+    }
+    // The account that removed it still lists the removal, as it was then.
+    expect(await removedList(deps, seller)).toEqual([expect.objectContaining({ endpoint_id: device.endpointId, name: "their server" })]);
+    expect(await removedList(deps, buyer)).toEqual([]);
+    // And it has no say over the device now.
+    expect((await call(deps, "DELETE", `/devices/${device.endpointId}`, { cookie: seller })).status).toBe(404);
+  });
+
+  it("test_fr_h11_a_key_that_moved_on_still_needs_its_old_accounts_leave_to_return", async () => {
+    const deps = makeDeps();
+    const { cookie: first, device } = await removed(deps, 72);
+    const second = await signIn(deps, { id: 73, login: "second" });
+    await linkDevice(deps, { cookie: second }, device);
+    expect((await call(deps, "DELETE", `/devices/${device.endpointId}`, { cookie: second })).status).toBe(204);
+    for (const cookie of [first, second]) {
+      const link = await startLink(deps, device.endpointId);
+      const back = await call(deps, "POST", `/link-codes/${link.user_code}`, { cookie, json: { approve: true } });
+      expect(back.status).toBe(409);
+      expect(((await back.json()) as { code: string }).code).toBe("readmit_required");
+    }
+    expect((await call(deps, "POST", `/devices/${device.endpointId}/readmit`, { cookie: first })).status).toBe(200);
+    await linkDevice(deps, { cookie: first }, device);
+    expect(await deviceIds(deps, first)).toContain(device.endpointId);
+    expect(await deviceIds(deps, second)).toEqual([]);
+  });
+
+  it("test_fr_h11_a_key_is_live_in_one_account_only", async () => {
+    const deps = makeDeps();
+    const { device } = await removed(deps, 74);
+    const a = await signIn(deps, { id: 75, login: "a" });
+    const b = await signIn(deps, { id: 76, login: "b" });
+    const [forA, forB] = [await startLink(deps, device.endpointId), await startLink(deps, device.endpointId)];
+    expect((await call(deps, "POST", `/link-codes/${forA.user_code}`, { cookie: a, json: { approve: true } })).status).toBe(204);
+    expect((await call(deps, "POST", `/link-codes/${forB.user_code}`, { cookie: b, json: { approve: true } })).status).toBe(204);
+    const won = await claim(deps, device, forA);
+    expect(won.status).toBe(201);
+    const { device_token: token } = (await won.json()) as { device_token: string };
+    expect((await claim(deps, device, forB)).status).toBe(409);
+    expect(await deviceIds(deps, a)).toEqual([device.endpointId]);
+    expect(await deviceIds(deps, b)).toEqual([]);
+    expect((await call(deps, "GET", "/devices", { token })).status).toBe(200);
+    // Live, it cannot ask to join anywhere.
+    const again = await call(deps, "POST", "/device-links", { json: { endpoint_id: device.endpointId, name: "x", role: "computer" } });
+    expect(again.status).toBe(409);
+  });
+
+  it("test_fr_h11_a_watch_ends_when_its_key_moves_to_another_account", async () => {
+    let move: (() => Promise<void>) | null = null;
+    const deps = makeDeps({
+      sleep: async () => {
+        const run = move;
+        move = null;
+        await run?.();
+      },
+    });
+    const first = await signIn(deps, { id: 77, login: "first" });
+    const second = await signIn(deps, { id: 78, login: "second" });
+    const device = await newDevice();
+    const token = await linkDevice(deps, { cookie: first }, device);
+    move = async () => {
+      expect((await call(deps, "DELETE", `/devices/${device.endpointId}`, { cookie: first })).status).toBe(204);
+      await linkDevice(deps, { cookie: second }, device);
+    };
+    const watched = await call(deps, "GET", `/pkarr/watch?keys=${device.z32}&since=0&wait=30`, { token });
+    expect(watched.status).toBe(401);
   });
 });
