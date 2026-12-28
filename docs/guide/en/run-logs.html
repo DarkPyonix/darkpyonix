@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Run logs &middot; darkpyonix guide</title>
-<meta name="description" content="Every DarkPyonix run is recorded beside the file in __runs__/<file>/<run_id>.ipynb. Inside the kernel, the __runs__ variable reads those logs as dicts with attribute access.">
+<meta name="description" content="Every DarkPyonix run is recorded beside the file in __runs__/<file>/<session_id>.ipynb, one record per kernel session. Inside the kernel, the __runs__ variable reads those logs as dicts with attribute access.">
 <link rel="canonical" href="https://darkpyonix.dev/darkpyonix/en/run-logs.html">
 <link rel="alternate" hreflang="en" href="run-logs.html">
 <link rel="alternate" hreflang="ko" href="../ko/run-logs.html">
@@ -53,8 +53,8 @@
 
   <main id="main">
     <p class="eyebrow">Run logs</p>
-    <h1>Every run leaves a notebook</h1>
-    <p class="lede">You do not redirect output to a log file. The kernel writes each run as an nbformat 4 notebook beside the source file, while it runs.</p>
+    <h1>Every kernel session leaves one notebook</h1>
+    <p class="lede">You do not redirect output to a log file. The kernel keeps one nbformat 4 notebook per session beside the source file and writes it while it runs. Running cells one by one still leaves one record.</p>
 
     <h2 id="folder">The <code>__runs__</code> folder</h2>
     <figure class="codeblock" data-copy="Copy" data-copied="Copied">
@@ -69,10 +69,13 @@
     </figure>
 
     <ul>
-      <li>One run is one request: the whole file or a few cells.</li>
+      <li>One record file is one kernel session. A session starts when the kernel starts or restarts, and all its runs go into the same file.</li>
+      <li>Running a cell again replaces that cell's outputs and raises its execution count, as in Jupyter.</li>
+      <li>One run is one request: the whole file or a few cells. The record's <code>runs</code> lists the session's runs newest first.</li>
+      <li>The file name, <code>session_id</code>, is the <code>run_id</code> of the session's first run.</li>
       <li><code>run_id</code> is <code>YYYYMMDD-HHMMSS-&lt;4 hex&gt;</code> in UTC, so names sort by time.</li>
-      <li><code>index.json</code> lists the runs newest first with id, status, start, end and mode. It is rebuilt if it is damaged.</li>
-      <li>Any Jupyter viewer opens the <code>.ipynb</code>. Notebook metadata <code>metadata.darkpyonix</code> holds the run id, kernel id, file hash, mode, params, status, times, interpreter and host.</li>
+      <li><code>index.json</code> lists the runs newest first with id, session, status, start, end and mode. It is rebuilt if it is damaged.</li>
+      <li>Any Jupyter viewer opens the <code>.ipynb</code>. Notebook metadata <code>metadata.darkpyonix</code> holds the session id, the run list, the latest run's id, kernel id, file hash, mode, params, status, times, interpreter and host.</li>
     </ul>
 
     <h2 id="written">How it is written</h2>
@@ -81,7 +84,7 @@
       before the kill. Its status stays <code>running</code>; the next kernel for that file marks it
       <code>crashed</code>.</p>
     <p>Status values are <code>running</code>, <code>ok</code>, <code>error</code>, <code>interrupted</code> and
-      <code>crashed</code>. When one cell's stream output passes 16 MiB (<code>DARKPYONIX_RUN_OUTPUT_LIMIT</code>), the rest goes to <code>&lt;run_id&gt;.cell&lt;index&gt;.log</code> beside the notebook, so the notebook stays readable. Live events are not limited.</p>
+      <code>crashed</code>. When one cell's stream output passes 16 MiB (<code>DARKPYONIX_RUN_OUTPUT_LIMIT</code>), the rest goes to <code>&lt;session_id&gt;.cell&lt;index&gt;.log</code> beside the notebook, so the notebook stays readable. Live events are not limited.</p>
 
     <h2 id="cells">Mapping logs to cells</h2>
     <p>Each cell in a log carries its index, type, title, status, times and <code>source_sha256</code>, the hash

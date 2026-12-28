@@ -1,0 +1,122 @@
+name: Editor VSC test
+
+# SPEC FR-M10 for `vsc` (#172): the real VS Code CLI's `code serve-web`, started by a dedicated
+# manager with --cli-data-dir and --commit-id, fetches its server, and the manager installs the
+# server's extension set (the DarkPyonix theme as a VSIX, a Marketplace id) through that server's
+# bin/code-server. `code serve-web` itself has no extension CLI (INTENT D27, 2026-12-03).
+# The manager downloads nothing from Microsoft: the VS Code CLI here stands in for the user's
+# own `code`, and this check accepts the VS Code Server licence as the user would.
+# Called by ci.yml (dispatch only).
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # The DarkPyonix theme of this Ember commit is the VSIX the main server would pass.
+  EMBER_REF: 255cffee1280dcbf623f1b7604cbabba9bc8c4a8
+  CARGO_TERM_COLOR: always
+
+jobs:
+  vsc:
+    name: VS Code serve-web extensions (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 5
+      - uses: actions/checkout@v4
+        timeout-minutes: 5
+        with:
+          repository: DarkPyonix/darkpyonix-ember
+          ref: ${{ env.EMBER_REF }}
+          path: ember
+          sparse-checkout: extensions/vscode-darkpyonix-theme
+      - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
+      - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 10
+        with:
+          workspaces: darkpyonix/manager
+      - uses: actions/setup-node@v4
+        timeout-minutes: 5
+        with:
+          node-version: "22"
+
+      - name: Build the binary
+        timeout-minutes: 20
+        working-directory: darkpyonix/manager
+        run: cargo build -p darkpyonix
+
+      - name: Package the theme and fetch the VS Code CLI
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          (cd ember/extensions/vscode-darkpyonix-theme &&
+            npx -y @vscode/vsce@3 package --allow-missing-repository --skip-license -o "$RUNNER_TEMP/theme.vsix")
+          mkdir -p "$RUNNER_TEMP/vscode"
+          curl -fsSL -o "$RUNNER_TEMP/vscode/cli.tgz" "https://update.code.visualstudio.com/latest/cli-linux-x64/stable"
+          tar -xzf "$RUNNER_TEMP/vscode/cli.tgz" -C "$RUNNER_TEMP/vscode"
+          "$RUNNER_TEMP/vscode/code" --version
+
+      - name: The real code serve-web through the manager
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export DARKPYONIX_HOME="$RUNNER_TEMP/dpx-home"
+          export DARKPYONIX_MANAGER_TOKEN=editor-vsc-check
+          export VSCODE_CLI_DATA_DIR="$RUNNER_TEMP/user-vscode-cli"
+          dpx="$PWD/darkpyonix/manager/target/debug/darkpyonix"
+          "$dpx" editor install --runtime vsc --code "$RUNNER_TEMP/vscode/code" --accept-server-license-terms
+          cat "$DARKPYONIX_HOME/editor.toml"
+          commit=$(sed -n 's/^commit = "\([0-9a-f]*\)"/\1/p' "$DARKPYONIX_HOME/editor.toml" | head -1)
+          test -n "$commit"
+
+          out="$RUNNER_TEMP/manager.out"
+          "$dpx" manager --dedicated --port 0 >"$out" 2>"$RUNNER_TEMP/manager.err" &
+          mgr=$!
+          cleanup() {
+            kill "$mgr" 2>/dev/null || true
+            sleep 2
+            tail -n 20 "$RUNNER_TEMP/manager.err" || true
+            tail -n 40 "$DARKPYONIX_HOME/editor/vsc.log" || true
+          }
+          trap cleanup EXIT
+          for _ in $(seq 60); do [ -s "$out" ] && break; sleep 0.5; done
+          url=$(head -n 1 "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["url"])')
+          auth="Authorization: Bearer $DARKPYONIX_MANAGER_TOKEN"
+
+          curl -fsS -m 120 -X POST -H "$auth" -H 'content-type: application/json' -d '{}' "$url/api/editor/vsc/launch"
+          echo
+
+          # The theme as the node passes it from the main server.
+          sha=$(sha256sum "$RUNNER_TEMP/theme.vsix" | cut -d' ' -f1)
+          code=$(curl -sS -m 60 -o /dev/null -w '%{http_code}' -X PUT -H "$auth" \
+            -H 'content-type: application/octet-stream' --data-binary "@$RUNNER_TEMP/theme.vsix" \
+            "$url/api/editor/vsix/$sha")
+          echo "PUT vsix: $code"
+          [ "$code" = 201 ] || [ "$code" = 204 ]
+
+          body=$(printf '{"extensions":[{"id":"DarkPyonix.vscode-darkpyonix-theme","vsix":"%s"},{"id":"redhat.vscode-yaml"}],"theme":"DarkPyonix Dark"}' "$sha")
+          code=$(curl -sS -m 400 -o "$RUNNER_TEMP/presets.json" -w '%{http_code}' -X PUT -H "$auth" \
+            -H 'content-type: application/json' -d "$body" "$url/api/editor/vsc/presets")
+          echo "PUT presets: $code"; cat "$RUNNER_TEMP/presets.json"; echo
+          [ "$code" = 200 ]
+
+          server="$DARKPYONIX_HOME/editor/vsc-cli/serve-web/$commit/bin/code-server"
+          test -x "$server"
+          listed=$("$server" --list-extensions --show-versions --server-data-dir "$DARKPYONIX_HOME/editor/data/vsc")
+          echo "$listed"
+          for id in darkpyonix.vscode-darkpyonix-theme@0.0.2 redhat.vscode-yaml@ darkpyonix.presets@; do
+            echo "$listed" | grep -qi "^$id" || { echo "missing: $id"; exit 1; }
+          done
+          # Nothing went to the user's own VS Code CLI data dir.
+          test ! -e "$VSCODE_CLI_DATA_DIR/serve-web"
+
+          # The presets restarted vsc; launch waits until it answers again.
+          curl -fsS -m 120 -X POST -H "$auth" -H 'content-type: application/json' -d '{}' "$url/api/editor/vsc/launch"
+          echo
+          page=$(curl -fsS -m 120 -H "$auth" "$url/ide/vsc/")
+          echo "$page" | grep -q workbench || { echo "no workbench page"; echo "$page" | head -c 2000; exit 1; }

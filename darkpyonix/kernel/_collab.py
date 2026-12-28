@@ -27,7 +27,8 @@ is echoed by every event that request causes.
 Disk (FR-S5): edits are written atomically ``save_debounce`` seconds after the last one,
 through ``darkpyonix.format`` so untouched cells keep their exact bytes. The background
 thread polls the file's ``(mtime_ns, size)``; on change it hashes the bytes, and a hash other
-than the last one this object read or wrote means an external edit: the file is re-parsed,
+than the last one this object read or wrote means an external edit: once the file has stopped
+changing (``SETTLE_SECONDS``) it is re-parsed,
 cells are matched ``cell_id`` → ``source_sha256`` → position, and ``doc.reloaded`` is sent.
 A locked cell that changed on disk keeps the lock holder's content and is marked
 ``conflict`` (``doc.conflict``) until the holder updates or the lock is released. While a
@@ -61,6 +62,10 @@ Handler = Callable[[Dict[str, Any]], Dict[str, Any]]
 # FR-A3 capability names. The kernel never checks them (FR-S8, INTENT D5, D18): the manager has
 # already decided; the names are only echoed in presence.
 CAPABILITY_NAMES = ("read", "history", "execute", "edit", "manage")
+
+# FR-S5: a changed file is read once it has stayed the same this long. Another program that
+# writes in place empties the file first, and an empty file read as an edit loses every cell id.
+SETTLE_SECONDS = 0.1
 
 CURSOR_MIN_INTERVAL = 1.0 / 20  # FR-S4: at most 20 cursor events per second per client
 
@@ -184,6 +189,8 @@ class DocumentState(object):
         self._next_poll = 0.0
         self._known_stat = None  # type: Optional[Tuple[int, int]]
         self._known_sha = None  # type: Optional[str]
+        # The changed file waiting to settle, and when it was first seen like that.
+        self._changing = None  # type: Optional[Tuple[Tuple[int, int], float]]
         self._rid = None  # type: Optional[str]  # request_id of the request being served
 
         self._stop = threading.Event()
@@ -222,10 +229,11 @@ class DocumentState(object):
         self.flush()
 
     def flush(self) -> None:
-        """Write pending edits now (e.g. before a run reads the file)."""
+        """Write pending edits now (e.g. before a run reads the file). A changed file is taken as
+        it is: the caller reads it next and cannot wait for it to settle."""
         with self._lock:
             if self._dirty:
-                self._save()
+                self._save(settled=True)
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -339,6 +347,7 @@ class DocumentState(object):
     def _reindex(self) -> None:
         for i, e in enumerate(self._entries):
             e.cell.index = i
+        dpformat.compute_layout([e.cell for e in self._entries])
 
     def _lock_dict(self, lk: _Lock) -> Dict[str, Any]:
         remaining = max(0.0, lk.last_activity + self.idle_lock_seconds - self._clock())
@@ -352,7 +361,9 @@ class DocumentState(object):
         out = {"cell_id": e.cell_id, "index": c.index, "type": c.type, "raw_type": c.raw_type,
                "title": c.title,
                "metadata": dict(c.metadata), "source": c.source,
-               "source_sha256": c.source_sha256, "version": e.version}  # type: Dict[str, Any]
+               "source_sha256": c.source_sha256, "version": e.version,
+               "row": c.row, "width": c.width,
+               "group": dict(c.group) if c.group is not None else None}  # type: Dict[str, Any]
         lk = self._locks.get(e.cell_id)
         if lk is not None:
             out["lock"] = self._lock_dict(lk)
@@ -487,6 +498,7 @@ class DocumentState(object):
         if regen:
             cell.header = ""  # serialize generates a fresh marker + metadata block
             changed = True
+            dpformat.compute_layout([e.cell for e in self._entries])
         if changed:
             entry.version += 1
         return changed
@@ -737,11 +749,22 @@ class DocumentState(object):
             return None
         return (st.st_mtime_ns, st.st_size)
 
-    def _check_disk(self) -> bool:
-        """Reload if the file changed outside this object. True if it did."""
+    def _check_disk(self, settled: bool = False) -> bool:
+        """Reload if the file changed outside this object. True if it did. A file that may still
+        be changing is left for the next look, soon (``_changing``), unless ``settled``."""
         st = self._stat()
         if st is None or st == self._known_stat:
+            self._changing = None
             return False
+        now = self._clock()
+        if not settled:
+            if self._changing is None or self._changing[0] != st:
+                self._changing = (st, now)
+            due = self._changing[1] + SETTLE_SECONDS
+            if now < due:
+                self._next_poll = min(self._next_poll, due)
+                return False
+        self._changing = None
         data = self._read_bytes()
         if data is None:
             return False
@@ -859,9 +882,12 @@ class DocumentState(object):
                 cells.append(e.cell)
         return dpformat.serialize(dpformat.NotebookDocument(self.path, cells, "", bom=self._bom))
 
-    def _save(self) -> None:
+    def _save(self, settled: bool = False) -> None:
         # Never overwrite an external change we have not seen yet.
-        if self._check_disk():
+        if self._check_disk(settled):
+            return
+        if self._changing is not None:
+            self._save_due = self._changing[1] + SETTLE_SECONDS
             return
         data = self._serialize().encode("utf-8")
         directory = os.path.dirname(self.path)

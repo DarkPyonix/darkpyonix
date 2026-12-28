@@ -57,9 +57,8 @@ flowchart LR
 | **메인 페이지** | `darkpyonix-ash` | darkpyonix.dev 루트: 랜딩과 ash 웹 앱. ash CI가 빌드해 조직 GitHub Pages 사이트(`DarkPyonix.github.io`)에 올립니다. 정적 파일만 내고 위 API를 부릅니다(SPEC FR-H12) |
 | ember server / ember node / 클라이언트 | `darkpyonix-ember` | 대화 우선 워크벤치, 셸 래핑, 컴퓨터 전환, A2A, 원격 브라우저 |
 | ash | `darkpyonix-ash` | Starboard 포크. darkpyonix.dev 메인 페이지로 배포됩니다. 호스팅한 노트북을 커널 없이 보여 주고, 공유 토큰으로 공유된 커널에 접근합니다 |
-| 노트북 렌더러 | `vscode-darkpyonix`, `intellij-darkpyonix` | `.py`/`.pynb` 셀 표시와 실행 기록 맵핑. 그 컴퓨터의 매니저에 붙습니다 |
+| 노트북 렌더러 | `darkpyonix-ember` (VS Code·IntelliJ 확장) | `.py`/`.pynb` 셀 표시와 실행 기록 맵핑. 그 컴퓨터의 매니저에 붙습니다 |
 | IDE 창 워크벤치 | `darkpyonix-ember` (`proxy/`) | 각 컴퓨터의 VS Code 서버를 감싸서 냅니다 |
-| 테마 | `vscode-darkpyonix-theme` | 불사조 디자인 테마 |
 
 클라이언트와 ember server 사이, ember server와 각 컴퓨터 사이는 모두 letify-link 터널 위의 HTTPS입니다(Ember INTENT D36). 기기는 darkpyonix.dev의 pkarr 디렉터리에서 서로의 주소와 중계 제안을 찾고(랑데부), 메인 서버와 홀펀칭으로 연결합니다. 기기끼리 직결이 안 되면 사용자의 메인 서버가 암호문을 중계합니다. darkpyonix.dev는 중계하지 않습니다(INTENT D23). 에이전트 셸 래핑과 머신 이동의 세부(트랜스크립트, 무효화, A2A)는 ember 문서가 정의합니다. 이 문서는 그 경계에서 커널 스택이 무엇을 제공하는지만 다룹니다(§6).
 
@@ -210,7 +209,7 @@ flowchart LR
 - 협업 동기화는 2025 WebSocket(`/api/ws/kernels/{kernel_id}`)이고, 매니저가 검사한 뒤 커널에 넘깁니다(INTENT D19, SPEC FR-S9). 구현됨(#49).
 - 전용 매니저는 2025 비밀번호 인증을 그대로 씁니다. 비밀번호와 마스터 토큰은 매니저마다 하나입니다(`/api/auth…`, SPEC FR-A4). 커널 접근 토큰(초기, 로그인, 공유)은 커널이 들고 있고, 매니저는 제어 채널로 커널에 확인을 요청합니다. 그래서 어느 매니저로 들어와도 통합니다. 커널이 종료돼도 남으며 파일이 지워지면 지워집니다(INTENT D17, SPEC FR-A5·FR-A6·FR-K10, 구현 대기 #48).
 - 허브는 주소를 찾아 줄 뿐 트래픽의 경로에 있지 않고, 내용은 끝단 사이에서 암호화합니다(SPEC NFR-H1, INTENT D23).
-- 브라우저는 letify-link를 말하지 못하므로, 브라우저 ash가 NAT 뒤의 전용 매니저에 닿는 길은 사용자 결정 전입니다(PROJECT Q19, #130). 다른 기기의 CLI·IDE는 지금 Ember의 전송을 거쳐 매니저에 닿습니다(§6). Ember 없이 닿는 길은 PROJECT Q20(#131)입니다.
+- 브라우저는 letify-link를 말하지 못하므로, 브라우저 ash가 NAT 뒤의 전용 매니저에 닿는 길은 사용자 결정 전입니다(PROJECT Q19, #130). 다른 기기의 CLI·IDE·에이전트는 Ember의 전송을 거쳐서만 매니저에 닿습니다(§6). 그 기기의 ember node가 매니저 포트를 Ember의 전송 위로 내고, 매니저는 자기 루프백 포트에서만 들으며 letify·pkarr에 의존하지 않습니다(INTENT D29, SPEC FR-M13, 사용자 결정 2026-12-05).
 
 ## 6. ember와의 경계
 
@@ -266,7 +265,7 @@ sequenceDiagram
 
   C->>A: POST /notebooks {title, visibility}
   A-->>C: 201 {notebook_id: n_…}
-  C->>A: POST /notebooks/n_…/versions (source=train.py, run=<run_id>.ipynb)
+  C->>A: POST /notebooks/n_…/versions (source=train.py, run=<session_id>.ipynb)
   A->>R2: 본문 쓰기
   A-->>C: 201 {version: 1}
   V->>A: GET /notebooks/n_… , …/versions/latest/source, …/run
