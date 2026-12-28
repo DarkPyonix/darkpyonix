@@ -51,11 +51,21 @@ AGENT_RESUME = {
 }
 
 
-def _idle_limit() -> float:
+def _seconds(name: str, default: float) -> float:
     try:
-        return float(os.environ.get("DARKPYONIX_TERM_EXITED_IDLE", "86400"))
+        return float(os.environ.get(name, default))
     except ValueError:
-        return 86400.0
+        return default
+
+
+def _idle_limit() -> float:
+    return _seconds("DARKPYONIX_TERM_EXITED_IDLE", 86400.0)
+
+
+def _restore_grace() -> float:
+    """How long the restore state of a child that ended by itself is kept (FR-M12). A shutdown
+    signals the child and the keeper together, so a keeper that lives on saw the user's own exit."""
+    return _seconds("DARKPYONIX_TERM_RESTORE_GRACE", 10.0)
 
 
 def terms_dir() -> str:
@@ -220,6 +230,7 @@ class Keeper:
         self.clients = {}  # type: Dict[int, _Client]
         self.idle_since = time.monotonic()
         self.kill_at = None  # type: Optional[float]
+        self.drop_at = None  # type: Optional[float]  # when the restore state goes
         self.removing = False
         self.control = control_address(self.term_id)
         self.hook = cli_hook_path(self.term_id)
@@ -254,7 +265,7 @@ class Keeper:
         return body
 
     def write_restore(self) -> None:
-        if not self.restore:
+        if not self.restore or self.state != "running":
             return
         data = {"format": FORMAT, "term_id": self.term_id, "kind": self.kind, "cwd": self.cwd,
                 "project": self.project, "title": self.title, "tags": self.tags,
@@ -304,10 +315,13 @@ class Keeper:
         self.exit = dict(self.pty.finish(), at=_now())
         self.state = "exited"
         self.idle_since = time.monotonic()
-        # A shell the user ended, or one ended through KILL, is not brought back after a reboot. One
-        # killed by a signal from outside (the machine going down) keeps its restore state.
-        if self.exit["signal"] is None or self.kill_at is not None:
+        # A terminal ended through KILL is not brought back after a reboot, and one killed by a
+        # signal from outside (the machine going down) is. One that ended with a code was ended by
+        # the user, or by itself at a shutdown: it is the user's if this keeper outlives the grace.
+        if self.kill_at is not None:
             self.drop_restore()
+        elif self.exit["signal"] is None:
+            self.drop_at = time.monotonic() + _restore_grace()
         self.kill_at = None
         out = jframe(EXIT, {"code": self.exit["code"], "signal": self.exit["signal"]})
         for c in list(self.clients.values()):
@@ -491,10 +505,10 @@ class Keeper:
             self.ring += ("\x1b[2m%s\x1b[0m\r\n" % self.notice).encode("utf-8")
         self.spawn()
         self.write_restore()
+        self._running = True
         signal.signal(signal.SIGTERM, lambda *_: self._stop())
         if hasattr(signal, "SIGHUP"):
             signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        self._running = True
         self.responder.start()
         try:
             while self._running:
@@ -513,10 +527,15 @@ class Keeper:
                             self._read_client(c)
                 if self.kill_at is not None and time.monotonic() > self.kill_at and self.state == "running":
                     self.pty.force_kill()
+                if self._running and self.drop_at is not None and time.monotonic() > self.drop_at:
+                    self.drop_restore()
+                    self.drop_at = None
                 if self.removing and not any(c.out for c in self.clients.values()):
                     break
                 if (self.state == "exited" and not self.clients
                         and time.monotonic() - self.idle_since > _idle_limit()):
+                    if self.drop_at is not None:
+                        self.drop_restore()
                     break
         finally:
             self.responder.stop(bye=True)
