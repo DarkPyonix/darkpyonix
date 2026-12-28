@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path as UrlPath, Request, State};
+use axum::http::uri::Authority;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -29,7 +30,8 @@ use crate::error::ApiError;
 /// The runtimes, in the order `GET /api/editor` lists them. Ember's editor server types map onto
 /// them: Code OSE → `ose`, VS Code → `vsc`, Manual Script → `script` (INTENT D27).
 pub const RUNTIMES: [&str; 3] = ["ose", "vsc", "script"];
-pub const TICKET_COOKIE: &str = "dpx-editor";
+/// The ticket cookie's name, before the port ([`ticket_cookie`]).
+const TICKET_COOKIE: &str = "dpx-editor";
 pub const TICKET_QUERY: &str = "dpx-ticket";
 /// A ticket nobody used is gone after this long (FR-M9).
 pub const UNUSED_TICKET_TTL: Duration = Duration::from_secs(5 * 60);
@@ -899,7 +901,31 @@ fn query_pairs(query: Option<&str>) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// The name of the ticket cookie at the address the browser asked. It holds the port, because a
+/// browser sends a cookie to every port of a host: with one name, the ticket of a second manager
+/// behind another port would replace the first one's (SPEC FR-M9).
+fn ticket_cookie(req: &Request) -> String {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.parse::<Authority>().ok());
+    // HTTP/2 carries the host in :authority, HTTP/1.1 in Host.
+    let host = host.as_ref().or(req.uri().authority());
+    match host.and_then(Authority::port_u16) {
+        Some(port) => format!("{TICKET_COOKIE}-{port}"),
+        None => TICKET_COOKIE.to_string(),
+    }
+}
+
+/// Whether `name` is a ticket cookie, this manager's or another one's.
+fn is_ticket_cookie(name: &str) -> bool {
+    name.strip_prefix(TICKET_COOKIE)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+
 fn cookie_ticket(req: &Request) -> Option<String> {
+    let ours = ticket_cookie(req);
     req.headers()
         .get_all(header::COOKIE)
         .iter()
@@ -907,7 +933,7 @@ fn cookie_ticket(req: &Request) -> Option<String> {
         .flat_map(|v| v.split(';'))
         .find_map(|c| {
             let (k, v) = c.trim().split_once('=')?;
-            (k == TICKET_COOKIE).then(|| v.to_string())
+            (k == ours).then(|| v.to_string())
         })
 }
 
@@ -922,7 +948,8 @@ fn strip_credentials(req: &mut Request) {
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .map(|c| c.trim().to_string())
-        .filter(|c| !c.is_empty() && c.split_once('=').map(|(k, _)| k) != Some(TICKET_COOKIE))
+        .filter(|c| !c.is_empty())
+        .filter(|c| !c.split_once('=').is_some_and(|(k, _)| is_ticket_cookie(k)))
         .collect();
     req.headers_mut().remove(header::COOKIE);
     if !rest.is_empty() {
@@ -958,7 +985,8 @@ pub async fn gate(State(st): State<Arc<AppState>>, mut req: Request, next: Next)
             location.push_str(&serde_urlencoded::to_string(&rest).unwrap_or_default());
         }
         let cookie = format!(
-            "{TICKET_COOKIE}={ticket}; HttpOnly; SameSite=Strict; Path={}",
+            "{}={ticket}; HttpOnly; SameSite=Strict; Path={}",
+            ticket_cookie(&req),
             base_path(runtime)
         );
         let mut resp = StatusCode::FOUND.into_response();
@@ -2057,6 +2085,19 @@ mod tests {
         assert!(!is_extension_id("noname"));
         assert!(is_extension_version("1.2.3-rc.1"));
         assert!(!is_extension_version("1 2"));
+    }
+
+    #[test]
+    fn test_fr_m9_the_ticket_cookie_is_named_after_the_port() {
+        let at = |host: &str| {
+            let req = Request::builder().header(header::HOST, host);
+            ticket_cookie(&req.body(axum::body::Body::empty()).unwrap())
+        };
+        assert_eq!(at("127.0.0.1:4100"), "dpx-editor-4100");
+        assert_eq!(at("[::1]:4101"), "dpx-editor-4101");
+        assert_eq!(at("mac.example.dev"), "dpx-editor");
+        assert!(is_ticket_cookie("dpx-editor") && is_ticket_cookie("dpx-editor-4100"));
+        assert!(!is_ticket_cookie("dpx-editors"));
     }
 
     #[test]

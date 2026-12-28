@@ -456,8 +456,9 @@ INTENT D6, PROTOCOL §3.7. 사용자 결정: "스트림만 넘김". 매니저는
 - **서빙.** 매니저는 `/ide/<런타임>/` 아래의 HTTP와 WebSocket을 그 소켓으로 프록시합니다(접두어를 떼지 않음, `Host` 보존, Upgrade 뒤 바이트 잇기). 이 경로는 `/docs/`처럼 OpenAPI 계약 밖입니다.
 - **인증.** 다음 중 하나가 있어야 합니다. 없으면 `401`이고 요청은 에디터 서버에 닿지 않습니다.
   - 마스터 토큰 `Authorization: Bearer`. 공유 토큰은 통하지 않습니다. 에디터 서버는 터미널과 기계의 파일 전체를 열므로 노트북 하나의 공유로 줄 수 없습니다.
-  - 쿠키 `dpx-editor=<표>`: 그 런타임에 대해 살아 있는 실행 표(FR-M10).
-  - 질의 `?dpx-ticket=<표>`: 그 질의만 뺀 같은 주소로 `302`하면서 `Set-Cookie: dpx-editor=<표>; HttpOnly; SameSite=Strict; Path=/ide/<런타임>/`를 줍니다. 다른 질의는 그대로 둡니다.
+  - *[leader 승인] (darkpyonix leader, 2026-12-27, darkpyonix#199)* 쿠키 `dpx-editor-<포트>=<표>`: 그 런타임에 대해 살아 있는 실행 표(FR-M10). `<포트>`는 요청의 `Host`에 적힌 포트입니다. `Host`에 포트가 없으면 이름은 `dpx-editor`입니다. 쿠키는 포트를 구분하지 않으므로, 쿠키를 함께 쓰는 두 창이 같은 호스트의 다른 포트에서 매니저 둘을 열면 이름이 하나일 때 나중 표가 먼저 표를 덮습니다(Ember의 Windows 창, #199).
+  - 이름이 `dpx-editor`이거나 `dpx-editor-`로 시작하는 쿠키는 에디터 서버로 보내지 않습니다. 다른 매니저의 표일 수도 있기 때문입니다.
+  - 질의 `?dpx-ticket=<표>`: 그 질의만 뺀 같은 주소로 `302`하면서 `Set-Cookie: <위의 쿠키 이름>=<표>; HttpOnly; SameSite=Strict; Path=/ide/<런타임>/`를 줍니다. 다른 질의는 그대로 둡니다.
 - **표 수명.** 256비트 무작위이고 매니저 메모리에만 있습니다. 한 번도 쓰지 않은 표는 5분 뒤, 쓴 표는 마지막 사용 뒤 12시간 뒤 사라집니다. 그 런타임의 `stop`과 매니저 재시작에 모두 사라집니다. 표는 로그에 쓰지 않습니다.
 - **Windows: 루프백 포트와 연결 토큰** (`Done`, 리더 결정 2026-11-25, #170, PR #171, CI run 45939057214). Windows에는 0700 디렉터리의 유닉스 소켓이 없으므로, 매니저는 에디터 서버를 `--host 127.0.0.1 --port <빈 포트> --connection-token-file %DARKPYONIX_HOME%\editor\tokens\<런타임>.token --server-base-path /ide/<런타임>/ --server-data-dir …`로 띄웁니다(`--without-connection-token`과 `--socket-path`는 쓰지 않음). 포트는 띄울 때마다 매니저가 고릅니다.
   - 토큰은 띄울 때마다 새로 만드는 256비트 무작위 16진수이고, 파일은 사용자 전용 ACL(상속 끊음, 현재 사용자에게만 전체 권한, `icacls`로 확인)입니다. 토큰은 명령줄 인자에 나타나지 않습니다.
@@ -467,6 +468,7 @@ INTENT D6, PROTOCOL §3.7. 사용자 결정: "스트림만 넘김". 매니저는
   - **이름 있는 파이프를 쓰지 않는 이유(2026-11-25 실측, CI run 45564105243, windows-latest, Ember run 45547623834의 `dpx-ose-1.139.1-windows-x64`).** OSE는 `--socket-path \\.\pipe\<이름>`으로 파이프에 묶이고 HTTP에 답합니다(`HTTP/1.1 200 OK`). 그러나 Node(libuv)가 만든 파이프의 DACL은 `Everyone: Read, Synchronize`, `NT AUTHORITY\ANONYMOUS LOGON: Read, Synchronize`, `SYSTEM`과 `Administrators`: 전체 권한이어서 사용자 전용이 아니고, Node는 파이프의 보안 서술자를 정하는 방법을 주지 않으므로 매니저가 좁힐 수 없습니다.
   - 테스트(`test-editor-windows.yml` "Editor Windows test", windows-latest, CI run 45939057214에서 여섯 개 모두 통과, 실제 OSE 1.139.1이 매니저를 거쳐 `/ide/ose/`에 200과 workbench를 답하고 토큰 쿠키는 브라우저에 가지 않음): `test_fr_m9_windows_editor_listens_on_loopback_with_a_token_file`, `test_fr_m9_windows_token_file_is_user_only`(icacls 출력에 현재 사용자만), `test_fr_m9_windows_token_is_not_in_the_command_line`, `test_fr_m9_windows_proxy_sends_the_token_cookie`, `test_fr_m9_windows_stop_ends_the_whole_server_tree`, `test_fr_m9_windows_server_tree_ends_when_the_manager_dies`(매니저의 런타임을 정상 종료 없이 버림).
 - 테스트(계획, 가짜 에디터 서버가 인자를 기록하고 `--socket-path`에서 HTTP와 WebSocket으로 답함): `test_fr_m9_dedicated_manager_starts_the_editor_with_its_socket_and_no_token`, `test_fr_m9_socket_directory_is_0700`, `test_fr_m9_ephemeral_manager_starts_no_editor`, `test_fr_m9_a_crashed_editor_is_restarted`, `test_fr_m9_the_editor_ends_with_the_manager`, `test_fr_m9_unauthenticated_request_never_reaches_the_editor`, `test_fr_m9_a_share_token_does_not_open_the_editor`, `test_fr_m9_a_long_home_puts_the_socket_in_a_private_temp_dir`, `test_fr_m9_bearer_request_and_websocket_are_proxied`, `test_fr_m9_ticket_query_redirects_once_and_sets_the_cookie`, `test_fr_m9_ticket_is_scoped_to_its_runtime`, `test_fr_m9_unused_ticket_expires`, `test_fr_m9_stop_revokes_the_tickets`
+- 테스트(#199, 아직 컴파일하지 않음): `test_fr_m9_two_managers_tickets_in_one_browser`, `test_fr_m9_the_ticket_cookie_is_named_after_the_port`
 
 ### FR-M10 에디터 제어 API — `Done` (INTENT D27, 리더 결정 2026-11-25, #162, #165, #168, CI run 45561769528, OSE 1.139.1 라이브 점검 2026-11-25)
 
