@@ -622,7 +622,7 @@ def test_fr_m11_attach_after_more_than_a_frame_of_output_gets_the_ring_in_frames
 def _keepers_of(term_id):
     """The keeper processes alive for ``term_id`` (their command line carries the spec)."""
     import subprocess
-    out = subprocess.run(["ps", "-axo", "pid=,args="], capture_output=True, text=True).stdout
+    out = subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, text=True).stdout
     return [line for line in out.splitlines()
             if "_term_keeper" in line and '"term_id": "%s"' % term_id in line]
 
