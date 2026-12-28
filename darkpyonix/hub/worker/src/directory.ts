@@ -149,7 +149,7 @@ async function watchTick(env: Env, p: Principal): Promise<number> {
   if (p.kind === "device") {
     const row = await env.DB.prepare(
       `SELECT a.records_version AS v, d.revoked_at AS revoked FROM accounts a
-       JOIN devices d ON d.endpoint_id = ? WHERE a.account_id = ?`,
+       JOIN devices d ON d.endpoint_id = ? AND d.account_id = a.account_id WHERE a.account_id = ?`,
     )
       .bind(p.endpointId, p.accountId)
       .first<{ v: number; revoked: number | null }>();
