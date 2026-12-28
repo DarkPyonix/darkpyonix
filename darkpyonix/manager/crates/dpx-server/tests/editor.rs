@@ -261,7 +261,7 @@ async fn test_fr_m9_unauthenticated_request_never_reaches_the_editor() {
     assert_eq!(r.status(), 401);
     let r = c
         .get(e.url("/ide/ose/"))
-        .header("cookie", "dpx-editor=forged")
+        .header("cookie", format!("{}=forged", ticket_cookie(&e)))
         .send()
         .await
         .unwrap();
@@ -347,6 +347,40 @@ async fn test_fr_m9_bearer_request_and_websocket_are_proxied() {
     assert_eq!(&echo, b"ping-bytes");
 }
 
+/// The name of the ticket cookie at this manager's address.
+fn ticket_cookie(e: &Editor) -> String {
+    let url = reqwest::Url::parse(&e.url("/")).unwrap();
+    format!("dpx-editor-{}", url.port().unwrap())
+}
+
+/// SPEC FR-M9 (#199): one browser holds the tickets of two managers on one host, and sends both
+/// to each. Each manager opens for its own, and neither ticket reaches an editor.
+#[tokio::test]
+async fn test_fr_m9_two_managers_tickets_in_one_browser() {
+    let one = Editor::start(Mode::Dedicated, true, |_| {}).await;
+    let two = Editor::start(Mode::Dedicated, true, |_| {}).await;
+    let mut jar = vec!["theme=dark".to_string()];
+    for e in [&one, &two] {
+        let l = e.s.admin().post("/api/editor/ose/launch", json!({})).await;
+        let ticket = l.body["ticket"].as_str().unwrap();
+        let page = e.url(&format!("/ide/ose/?dpx-ticket={ticket}"));
+        let r = e.client().get(page).send().await.unwrap();
+        assert_eq!(r.status(), 302);
+        let set = r.headers()["set-cookie"].to_str().unwrap();
+        let (name, value) = set.split(';').next().unwrap().split_once('=').unwrap();
+        // As a browser does: a cookie of the same name replaces the earlier one.
+        jar.retain(|c| c.split_once('=').unwrap().0 != name);
+        jar.push(format!("{name}={value}"));
+    }
+    for e in [&one, &two] {
+        let get = e.client().get(e.url("/ide/ose/"));
+        let r = get.header("cookie", jar.join("; ")).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{jar:?}");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["headers"]["cookie"], "theme=dark", "{v}");
+    }
+}
+
 #[tokio::test]
 async fn test_fr_m9_ticket_query_redirects_once_and_sets_the_cookie() {
     let e = Editor::start(Mode::Dedicated, true, |_| {}).await;
@@ -367,7 +401,7 @@ async fn test_fr_m9_ticket_query_redirects_once_and_sets_the_cookie() {
     assert_eq!(r.headers()["location"], "/ide/ose/?folder=%2Fwork&egw=1");
     let cookie = r.headers()["set-cookie"].to_str().unwrap().to_string();
     assert!(
-        cookie.starts_with(&format!("dpx-editor={ticket};")),
+        cookie.starts_with(&format!("{}={ticket};", ticket_cookie(&e))),
         "{cookie}"
     );
     for part in ["HttpOnly", "SameSite=Strict", "Path=/ide/ose/"] {
@@ -379,7 +413,7 @@ async fn test_fr_m9_ticket_query_redirects_once_and_sets_the_cookie() {
     );
     let r = c
         .get(e.url("/ide/ose/?folder=%2Fwork"))
-        .header("cookie", format!("theme=dark; dpx-editor={ticket}"))
+        .header("cookie", format!("theme=dark; {}={ticket}", ticket_cookie(&e)))
         .send()
         .await
         .unwrap();
@@ -410,7 +444,7 @@ async fn test_fr_m9_stop_revokes_the_tickets() {
     let r = e
         .client()
         .get(e.url("/ide/ose/"))
-        .header("cookie", format!("dpx-editor={ticket}"))
+        .header("cookie", format!("{}={ticket}", ticket_cookie(&e)))
         .send()
         .await
         .unwrap();
