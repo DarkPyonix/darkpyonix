@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import sys
 import time
@@ -249,15 +250,131 @@ def test_fr_m12_restore_file_holds_no_environment(term_home, scratch, monkeypatc
     assert oct(os.stat(path).st_mode & 0o777) == oct(0o600)
 
 
-def test_fr_m12_a_shell_the_user_exits_is_not_restored(term_home, scratch):
-    info = _term.new(None, cwd=scratch)
+def _exits(info):
+    """The user ends the terminal's shell; returns once the keeper says so."""
     c = _term.Client(info["control"])
     c.input(b"exit 0\n")
     deadline = time.monotonic() + 10
-    while os.path.exists(_term.restore_path(info["term_id"])) and time.monotonic() < deadline:
+    while time.monotonic() < deadline:
+        found = [t for t in _term.list_terms() if t["term_id"] == info["term_id"]]
+        if found and found[0]["state"] == "exited":
+            assert found[0]["exit"]["code"] == 0
+            return c
         time.sleep(0.1)
+    raise AssertionError("the shell never exited")
+
+
+def _state_goes(info, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while os.path.exists(_term.restore_path(info["term_id"])) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not os.path.exists(_term.restore_path(info["term_id"]))
+
+
+def test_fr_m12_a_shell_the_user_exits_is_not_restored(term_home, scratch, monkeypatch):
+    monkeypatch.setenv("DARKPYONIX_TERM_RESTORE_GRACE", "1.5")
+    info = _term.new(None, cwd=scratch)
+    c = _exits(info)
+    assert os.path.exists(_term.restore_path(info["term_id"])), "kept for the grace time"
+    assert _state_goes(info)
+    # An attached client that changes its size does not bring the state of an ended shell back.
+    c.resize(30, 100)
+    time.sleep(0.5)
     c.close()
     assert not os.path.exists(_term.restore_path(info["term_id"]))
+    os.kill(info["pid"], signal.SIGTERM)
+    _wait_keepers(info["term_id"], 0)
+    assert _term.restore_all() == []
+
+
+def test_fr_m12_the_grace_time_is_ten_seconds():
+    from darkpyonix import _term_keeper
+    assert _term_keeper._restore_grace() == 10.0
+
+
+def test_fr_m12_rm_and_an_idle_end_drop_the_state_within_the_grace_time(term_home, scratch, monkeypatch):
+    info = _term.new(None, cwd=scratch)
+    _exits(info).close()
+    _term.remove(info["term_id"])
+    assert _state_goes(info, 3)
+    monkeypatch.setenv("DARKPYONIX_TERM_EXITED_IDLE", "0.5")
+    info = _term.new(None, cwd=scratch)
+    _exits(info).close()
+    _wait_keepers(info["term_id"], 0, 5)
+    assert not os.path.exists(_term.restore_path(info["term_id"]))
+
+
+def test_fr_m12_kill_drops_the_state_at_once(term_home, scratch):
+    info = _term.new(None, cwd=scratch)
+    _term.kill(info["term_id"])
+    assert _state_goes(info, 5)
+
+
+# What an orderly shutdown sends, and in either order: c is the child's group, k the keeper.
+TOGETHER = [("c", "k"), ("k", "c")]
+
+
+def _orderly_shutdown(info, order, child_signals):
+    for who in order:
+        if who == "k":
+            os.kill(info["pid"], signal.SIGTERM)
+        else:
+            for sig in child_signals:
+                try:
+                    os.killpg(info["child_pid"], sig)
+                except ProcessLookupError:
+                    pass  # the first signal ended it
+    _wait_keepers(info["term_id"], 0)
+    try:
+        os.killpg(info["child_pid"], signal.SIGKILL)  # what ignored the signals
+    except (ProcessLookupError, PermissionError):
+        pass
+    time.sleep(_term.QUERY_GRACE)
+
+
+@pytest.mark.parametrize("order", TOGETHER, ids="-".join)
+@pytest.mark.parametrize("code", [0, 143])
+def test_fr_m12_an_agent_that_ends_itself_at_a_shutdown_comes_back(term_home, scratch, monkeypatch, code, order):
+    bin_dir, fake = _fake_cli(scratch, "claude")
+    with open(fake, "w") as f:
+        # Python, because a shell's trap runs too late to show the difference.
+        f.write("#!%s\nimport signal, sys, time\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(%d))\n"
+                "print('fake-claude', *sys.argv[1:], flush=True)\ntime.sleep(60)\n" % (sys.executable, code))
+    monkeypatch.setenv("PATH", bin_dir + os.pathsep + os.environ["PATH"])
+    info = _term.new([fake], cwd=scratch, kind="agent")
+    c = _term.Client(info["control"])
+    c.set_restore({"kind": "claude", "resume_id": "abc-123"})
+    _read_until(c, b"fake-claude")
+    c.close()
+    time.sleep(0.3)
+    _orderly_shutdown(info, order, [signal.SIGTERM])
+    assert [t["term_id"] for t in _term.restore_all()] == [info["term_id"]]
+    again = [t for t in _term.list_terms() if t["term_id"] == info["term_id"]][0]
+    c = _term.Client(again["control"])
+    _read_until(c, b"fake-claude --resume abc-123")
+    c.close()
+
+
+@pytest.mark.parametrize("order", TOGETHER, ids="-".join)
+@pytest.mark.parametrize("shell", ["zsh", "exits-on-hup"])
+def test_fr_m12_a_shell_ended_by_sighup_at_a_shutdown_comes_back(term_home, scratch, monkeypatch, shell, order):
+    path = shutil.which("zsh")
+    if shell == "exits-on-hup":  # the same end where zsh is not installed
+        path = os.path.join(scratch, "shell")
+        with open(path, "w") as f:
+            f.write("#!%s\nimport signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    "signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))\ntime.sleep(60)\n" % sys.executable)
+        os.chmod(path, 0o755)
+    if path is None:
+        pytest.skip("zsh is not installed")
+    monkeypatch.setenv("SHELL", path)
+    monkeypatch.setenv("ZDOTDIR", scratch)
+    info = _term.new(None, cwd=scratch)
+    time.sleep(1.0)  # the shell sets its signals
+    _orderly_shutdown(info, order, [signal.SIGTERM, signal.SIGHUP])
+    assert [t["term_id"] for t in _term.restore_all()] == [info["term_id"]]
+    again = [t for t in _term.list_terms() if t["term_id"] == info["term_id"]][0]
+    assert again["state"] == "running" and again["cwd"] == scratch
 
 
 def test_fr_m11_term_attach_types_into_the_terminal_and_detaches_with_ctrl_bracket(term_home, scratch):
@@ -619,7 +736,8 @@ def test_fr_m12_missing_agent_cli_falls_back_to_a_login_shell(term_home, scratch
         assert json.load(f)["agent"] == agent
 
 
-def test_fr_m12_restored_terminal_drops_its_state_when_the_user_exits(term_home, scratch):
+def test_fr_m12_restored_terminal_drops_its_state_when_the_user_exits(term_home, scratch, monkeypatch):
+    monkeypatch.setenv("DARKPYONIX_TERM_RESTORE_GRACE", "0.5")
     info = _term.new(None, cwd=scratch)
     _simulate_reboot(info)
     _term.restore_all()

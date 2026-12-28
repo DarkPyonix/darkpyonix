@@ -244,6 +244,31 @@ def test_fr_m12_windows_shell_comes_back_after_a_reboot(term_home, scratch):
     assert again["tags"] == {"label": "work"} and again.get("restored_at")
 
 
+def test_fr_m12_windows_a_shell_that_ends_with_a_code_at_a_shutdown_comes_back(term_home, scratch):
+    # Windows has no signal to tell a shutdown by: the child ends with a code, the keeper just ends.
+    info = _term.new(None, cwd=scratch)
+    c = _term.Client(info["control"])
+    c.input(b"exit 0\r\n")
+    assert _state(info["term_id"], "exited")["exit"]["code"] == 0
+    c.close()
+    os.kill(info["pid"], signal.SIGTERM)
+    time.sleep(_term.QUERY_GRACE + 1.0)
+    assert [t["term_id"] for t in _term.restore_all()] == [info["term_id"]]
+
+
+def test_fr_m12_windows_a_shell_the_user_exits_is_not_restored(term_home, scratch, monkeypatch):
+    monkeypatch.setenv("DARKPYONIX_TERM_RESTORE_GRACE", "0.5")
+    info = _term.new(None, cwd=scratch)
+    c = _term.Client(info["control"])
+    c.input(b"exit 0\r\n")
+    _state(info["term_id"], "exited")
+    c.close()
+    deadline = time.monotonic() + 10
+    while os.path.exists(_term.restore_path(info["term_id"])) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not os.path.exists(_term.restore_path(info["term_id"]))
+
+
 def test_fr_m11_windows_term_attach_types_and_detaches_with_ctrl_bracket(term_home, scratch):
     info = _term.new([CMD], cwd=scratch)
     from conftest import SRC_ROOT
