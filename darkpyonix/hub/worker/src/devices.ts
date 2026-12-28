@@ -194,14 +194,12 @@ export async function createLink(request: Request, env: Env, deps: Deps): Promis
   if (!validDeviceName(body.name)) throw ApiError.badRequest("name must be 1 to 64 characters");
   if (!validRole(body.role)) throw ApiError.badRequest("role must be main_server, computer or client");
   const now = nowSecs(deps.nowMs());
-  const taken = await env.DB.prepare("SELECT revoked_at, readmit_until FROM devices WHERE endpoint_id = ?")
+  // A removed key may ask: which account it would join, and whether that one removed it, is
+  // known when the link is approved (FR-H11).
+  const live = await env.DB.prepare("SELECT 1 AS x FROM devices WHERE endpoint_id = ? AND revoked_at IS NULL")
     .bind(endpointId)
-    .first<{ revoked_at: number | null; readmit_until: number | null }>();
-  // A removed key comes back only while its owner has re-admitted it (FR-H11).
-  const readmitted = taken !== null && taken.revoked_at !== null && (taken.readmit_until ?? 0) > now;
-  if (taken && !readmitted) {
-    throw ApiError.conflict("endpoint id already registered, or removed and not re-admitted");
-  }
+    .first();
+  if (live) throw ApiError.conflict("endpoint id already registered");
 
   const linkId = `l_${randomHex(16)}`;
   const challenge = randomHex(32);
@@ -301,13 +299,17 @@ export async function decideLinkCode(request: Request, env: Env, deps: Deps, cod
   if (body.approve && link.role === "main_server" && p.kind !== "session") {
     throw ApiError.forbidden("only a signed-in session may approve a main_server link");
   }
-  // A removed key's return is the owner's call alone (FR-H11).
+  // A removed key's return is the call of the account that removed it alone (FR-H11). To any
+  // other account it is a new device.
   if (body.approve) {
-    const known = await env.DB.prepare("SELECT account_id FROM devices WHERE endpoint_id = ?")
-      .bind(link.endpoint_id)
-      .first<{ account_id: string }>();
-    if (known && (p.kind !== "session" || p.accountId !== known.account_id)) {
-      throw ApiError.forbidden("only a signed-in session of its account may re-admit a removed key");
+    const removal = await env.DB.prepare("SELECT readmit_until FROM removals WHERE account_id = ? AND endpoint_id = ?")
+      .bind(accountId, link.endpoint_id)
+      .first<{ readmit_until: number | null }>();
+    if (removal && p.kind !== "session") {
+      throw ApiError.forbidden("only a signed-in session may re-admit a removed key");
+    }
+    if (removal && (removal.readmit_until ?? 0) <= now) {
+      throw ApiError.conflict("this account removed the key; re-admit it first", "readmit_required");
     }
   }
   // One main server per account (FR-H1, Ember INTENT D3): a second one only replaces the first.
@@ -395,6 +397,7 @@ export async function claimLink(request: Request, env: Env, deps: Deps, linkId: 
   // The partial unique index refuses a second active main server however the links raced.
   const replacing = old
     ? [
+        recordRemoval(env, accountId, old, now),
         env.DB.prepare(
           `UPDATE devices SET revoked_at = ?, online = 0
            WHERE endpoint_id = ? AND account_id = ? AND role = 'main_server' AND revoked_at IS NULL`,
@@ -402,16 +405,27 @@ export async function claimLink(request: Request, env: Env, deps: Deps, linkId: 
       ]
     : [];
   const joining = [
-    // A re-admitted removed key (FR-H11) gets its row back with new tokens; anything else is new.
+    // Nothing of the account a removed key was in comes along (FR-H11).
+    ...["names", "shares", "records"].map((table) =>
+      env.DB.prepare(
+        `DELETE FROM ${table} WHERE endpoint_id = ? AND EXISTS (SELECT 1 FROM devices WHERE endpoint_id = ? AND revoked_at IS NOT NULL)`,
+      ).bind(link.endpoint_id, link.endpoint_id),
+    ),
+    // A removed key gets its row back with new tokens, unless this account removed it and has not
+    // re-admitted it; a live key keeps its row, and the insert below fails.
     env.DB.prepare(
-      `UPDATE devices SET revoked_at = NULL, readmit_until = NULL, name = ?, role = ?, token_hash = ?,
-         resolve_token_hash = ?, last_seen = NULL, online = 0, app = NULL
-       WHERE endpoint_id = ? AND account_id = ? AND revoked_at IS NOT NULL AND readmit_until IS NOT NULL`,
-    ).bind(link.name, link.role, tokenHash, resolveHash, link.endpoint_id, accountId),
+      `UPDATE devices SET created_at = CASE WHEN account_id = ? THEN created_at ELSE ? END, account_id = ?,
+         revoked_at = NULL, name = ?, role = ?, token_hash = ?, resolve_token_hash = ?, last_seen = NULL, online = 0, app = NULL
+       WHERE endpoint_id = ? AND revoked_at IS NOT NULL AND NOT EXISTS (
+         SELECT 1 FROM removals WHERE account_id = ? AND endpoint_id = ? AND readmit_until IS NULL)`,
+    ).bind(accountId, now, accountId, link.name, link.role, tokenHash, resolveHash, link.endpoint_id, accountId, link.endpoint_id),
     env.DB.prepare(
       `INSERT INTO devices (endpoint_id, account_id, name, role, token_hash, resolve_token_hash, created_at)
        SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM devices WHERE token_hash = ?)`,
     ).bind(link.endpoint_id, accountId, link.name, link.role, tokenHash, resolveHash, now, tokenHash),
+    env.DB.prepare(
+      "DELETE FROM removals WHERE account_id = ? AND endpoint_id = ? AND EXISTS (SELECT 1 FROM devices WHERE token_hash = ?)",
+    ).bind(accountId, link.endpoint_id, tokenHash),
   ];
   const moving = old
     ? [
@@ -430,7 +444,7 @@ export async function claimLink(request: Request, env: Env, deps: Deps, linkId: 
   let replaced = false;
   try {
     const results = await env.DB.batch([...replacing, ...joining, ...moving, bumpDevicesVersion(env, accountId)]);
-    replaced = old !== null && results[0]!.meta.changes === 1;
+    replaced = old !== null && results[1]!.meta.changes === 1;
   } catch (err) {
     if (String(err).includes("devices.account_id")) {
       // Another main server joined after this link was approved; the link is spent.
@@ -448,6 +462,15 @@ export async function claimLink(request: Request, env: Env, deps: Deps, linkId: 
     .first<DeviceRow>();
   if (!device) throw ApiError.conflict("endpoint id already registered");
   return json(201, { device: deviceJson(device), device_token: token, resolve_token: resolveToken });
+}
+
+/** Notes that the account removes a live device (FR-H11). Before the update that revokes it. */
+function recordRemoval(env: Env, accountId: string, endpointId: string, now: number): D1PreparedStatement {
+  return env.DB.prepare(
+    `INSERT OR REPLACE INTO removals (account_id, endpoint_id, name, role, created_at, removed_at)
+     SELECT account_id, endpoint_id, name, role, created_at, ? FROM devices
+     WHERE account_id = ? AND endpoint_id = ? AND revoked_at IS NULL`,
+  ).bind(now, accountId, endpointId);
 }
 
 /** `POST /me/resolve-token`: a new read-only resolve token; the old one stops working (NFR-H2). */
@@ -558,20 +581,19 @@ export async function updateDevice(request: Request, env: Env, deps: Deps, endpo
   return json(200, deviceJson(await accountDevice(env, p, endpointId)));
 }
 
-/** `POST /devices/{endpoint_id}/readmit`: the owner lets a removed key link again (FR-H11). */
+/** `POST /devices/{endpoint_id}/readmit`: the owner lets a removed key join it again (FR-H11). */
 export async function readmitDevice(request: Request, env: Env, deps: Deps, endpointId: string): Promise<Response> {
   const now = nowSecs(deps.nowMs());
   const p = await principal(request, env, now);
   if (p.kind !== "session") throw ApiError.forbidden("only a signed-in session may re-admit a removed key");
-  const row = await env.DB.prepare("SELECT revoked_at FROM devices WHERE endpoint_id = ? AND account_id = ?")
-    .bind(endpointId, p.accountId)
-    .first<{ revoked_at: number | null }>();
-  if (!row) throw ApiError.notFound();
-  if (row.revoked_at === null) throw ApiError.conflict("the device is not removed");
   const expiresAt = now + LINK_TTL_SECS;
-  await env.DB.prepare("UPDATE devices SET readmit_until = ? WHERE endpoint_id = ? AND account_id = ? AND revoked_at IS NOT NULL")
-    .bind(expiresAt, endpointId, p.accountId)
+  const marked = await env.DB.prepare("UPDATE removals SET readmit_until = ? WHERE account_id = ? AND endpoint_id = ?")
+    .bind(expiresAt, p.accountId, endpointId)
     .run();
+  if (marked.meta.changes !== 1) {
+    await accountDevice(env, p, endpointId);
+    throw ApiError.conflict("the device is not removed");
+  }
   return json(200, { endpoint_id: endpointId, expires_at: expiresAt });
 }
 
@@ -584,11 +606,11 @@ export async function listRemovedDevices(request: Request, env: Env, deps: Deps)
   const p = await principal(request, env, now);
   if (p.kind !== "session") throw ApiError.forbidden("only a signed-in session may list removed devices");
   const { results } = await env.DB.prepare(
-    `SELECT endpoint_id, name, role, created_at, revoked_at, readmit_until FROM devices
-     WHERE account_id = ? AND revoked_at IS NOT NULL ORDER BY revoked_at DESC, endpoint_id LIMIT ?`,
+    `SELECT endpoint_id, name, role, created_at, removed_at, readmit_until FROM removals
+     WHERE account_id = ? ORDER BY removed_at DESC, endpoint_id LIMIT ?`,
   )
     .bind(p.accountId, MAX_REMOVED_LISTED)
-    .all<{ endpoint_id: string; name: string; role: string; created_at: number; revoked_at: number; readmit_until: number | null }>();
+    .all<{ endpoint_id: string; name: string; role: string; created_at: number; removed_at: number; readmit_until: number | null }>();
   return json(
     200,
     {
@@ -597,7 +619,7 @@ export async function listRemovedDevices(request: Request, env: Env, deps: Deps)
         name: d.name,
         role: d.role,
         created_at: d.created_at,
-        removed_at: d.revoked_at,
+        removed_at: d.removed_at,
         readmit_until: d.readmit_until !== null && d.readmit_until > now ? d.readmit_until : null,
       })),
     },
@@ -612,21 +634,23 @@ export async function removeDevice(request: Request, env: Env, deps: Deps, endpo
   // session-approved main_server link.
   const p = await principal(request, env, now);
   const accountId = requireSelfOrAccountAdmin(p, endpointId);
-  const { results: names } = await env.DB.prepare("SELECT name FROM names WHERE endpoint_id = ?")
-    .bind(endpointId)
+  const { results: names } = await env.DB.prepare("SELECT name FROM names WHERE endpoint_id = ? AND account_id = ?")
+    .bind(endpointId, accountId)
     .all<{ name: string }>();
-  const revoked = await env.DB.prepare(
-    "UPDATE devices SET revoked_at = ?, online = 0 WHERE account_id = ? AND endpoint_id = ? AND revoked_at IS NULL",
-  )
-    .bind(now, accountId, endpointId)
-    .run();
-  if (revoked.meta.changes !== 1) throw ApiError.notFound();
-  await env.DB.batch([
+  // One transaction, and only over a row this account holds: the key may join another account
+  // as soon as it is removed (FR-H11).
+  const gone = "endpoint_id = ? AND EXISTS (SELECT 1 FROM devices WHERE endpoint_id = ? AND account_id = ? AND revoked_at IS NOT NULL)";
+  const [, revoked] = await env.DB.batch([
+    recordRemoval(env, accountId, endpointId, now),
+    env.DB.prepare(
+      "UPDATE devices SET revoked_at = ?, online = 0 WHERE account_id = ? AND endpoint_id = ? AND revoked_at IS NULL",
+    ).bind(now, accountId, endpointId),
     bumpDevicesVersion(env, accountId),
-    env.DB.prepare("DELETE FROM names WHERE endpoint_id = ?").bind(endpointId),
-    env.DB.prepare("DELETE FROM shares WHERE endpoint_id = ?").bind(endpointId),
-    env.DB.prepare("DELETE FROM records WHERE endpoint_id = ?").bind(endpointId),
+    ...["names", "shares", "records"].map((table) =>
+      env.DB.prepare(`DELETE FROM ${table} WHERE ${gone}`).bind(endpointId, endpointId, accountId),
+    ),
   ]);
+  if (revoked!.meta.changes !== 1) throw ApiError.notFound();
   for (const { name } of names) deps.waitUntil(clearNameRecords(env, deps, name));
   return noContent();
 }
